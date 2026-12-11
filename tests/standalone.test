@@ -61,5 +61,15 @@ test standalone-1.7 {embedded constructor requires explicit embedded loading} -b
     list [catch {::tkcon::Embed .embedded} msg] $msg [winfo exists .embedded]
 } -result {1 {set ::tkcon::OPT(embedded) to 1 before loading tkcon} 0}
 
+test standalone-1.8 {native menus retain standalone controls and attachment targets} -body {
+    set m [.standalone cget -menu]
+    set labels {}
+    foreach {group label} {file Quit console {New Console} console {New Tab}
+	    console.attach Interpreter console.attach Socket prefs {Confirm Exit}} {
+	lappend labels [$m.$group entrycget $label -label]
+    }
+    set labels
+} -result {Quit {New Console} {New Tab} Interpreter Socket {Confirm Exit}}
+
 cleanupTests
 destroy .

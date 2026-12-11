@@ -292,8 +292,10 @@ test embedded-5.8 {private fonts do not change host TkCon-named fonts} -setup {
 test embedded-5.9 {local menu is optional and popup remains usable} -setup {
     consoleSetup -showmenu 0
 } -body {
-    list [winfo exists .console.menu] [.console.mbar type 0] [.console.mbar entrycget end -label]
-} -cleanup consoleCleanup -result {0 command Close}
+    set hidden [winfo manager .console.mbar]
+    .console.mbar.pop.prefs invoke "Show Menubar"
+    list $hidden [winfo manager .console.mbar] [.console.mbar.pop.file entrycget end -label]
+} -cleanup consoleCleanup -result {{} grid Close}
 
 test embedded-6.1 {Find dialog belongs to the host and closes with its pane} -setup {
     set w [consoleSetup]
@@ -375,6 +377,151 @@ test embedded-6.8 {completion and Return bindings use selected namespace} -setup
     list $command $::answer
 } -cleanup consoleCleanup -result {waveform completed}
 
+
+test menus-1.1 {themed row and popup expose matching menu groups} -setup {
+    consoleSetup
+} -body {
+    set result {}
+    foreach button [pack slaves .console.mbar] {
+	set label [$button cget -text]
+	set menu [$button cget -menu]
+	if {![winfo exists $menu] || [.console.mbar.pop entrycget $label -menu] ne
+		".console.mbar.pop.[string tolower $label]"} { error $label }
+	lappend result $label
+    }
+    set result
+} -cleanup consoleCleanup -result {File Console Edit Interp Prefs History Help}
+
+test menus-1.2 {both menus omit standalone operations and route Close to the host} -setup {
+    set ::actions {}
+    consoleSetup -closecommand {lappend ::actions}
+} -body {
+    foreach m {.console.mbar .console.mbar.pop} {
+	uplevel #0 [$m.interp cget -postcommand]
+	foreach {group label} {file Quit console {New Console} console {New Tab}
+		console {Attach To ...} prefs {Non-Tcl Attachments} prefs {Confirm Exit}
+		interp {Revert State} interp {Send tkcon Commands}} {
+	    if {![catch {$m.$group index $label}]} { error "unexpected $label" }
+	}
+	$m.file invoke Close
+	$m.console invoke "Close Console"
+    }
+    list $::actions [interp slaves]
+} -cleanup consoleCleanup -result {{.console .console .console .console} {}}
+
+test menus-1.3 {namespace menu changes evaluation while retaining partial input} -setup {
+    set w [consoleSetup]
+    namespace eval ::evaluation {variable value 15}
+    set old $::tkcon::OPT(maxmenu)
+    set ::tkcon::OPT(maxmenu) 10000
+} -body {
+    $w insert end pending
+    set m .console.mbar.console.name
+    uplevel #0 [$m cget -postcommand]
+    $m invoke ::evaluation
+    set value [::tkcon::EvalAttached {set value}]
+    .console.mbar.pop.console invoke "Application context"
+    list $value [::tkcon::Context] [$w get 1.0 end-1c]
+} -cleanup {
+    set ::tkcon::OPT(maxmenu) $old
+    consoleCleanup
+} -result {15 {namespace ::} {app> pending}}
+
+test menus-1.4 {history in both menus executes in current object} -setup {
+    oo::object create ::evaluator
+    set w [consoleSetup -object ::evaluator]
+    ::tkcon::EvalCmd $w {incr count}
+} -body {
+    foreach m {.console.mbar.history .console.mbar.pop.history} {
+	uplevel #0 [$m cget -postcommand]
+	$m invoke 0
+    }
+    ::tkcon::EvalAttached {set count}
+} -cleanup consoleCleanup -result 3
+
+test menus-1.5 {package dialog, error viewer and About work in object context} -setup {
+    oo::object create ::evaluator
+    set w [consoleSetup -object ::evaluator]
+    ::tkcon::EvalCmd $w {error sampleError}
+} -body {
+    set m .console.mbar.interp
+    uplevel #0 [$m cget -postcommand]
+    $m invoke "Manage Packages"
+    $m invoke "Show Last Error"
+    .console.mbar.help invoke 0
+    list [expr {[.console.interppkgs.loaded size] > 0}] \
+	    [string match *sampleError* [.console.__edit1.text get 1.0 end]] \
+	    [wm transient .console.about] [::tkcon::Context]
+} -cleanup consoleCleanup -result {1 1 . {object ::evaluator}}
+
+test menus-1.6 {popup inspection resolves procedure, variable and file in the pane} -setup {
+    namespace eval ::evaluation {variable sampleV 345; proc sampleP {} {return 456}}
+    set w [consoleSetup -namespace ::evaluation]
+    set path [makeFile {return 567} sample.tcl]
+    wm deiconify .
+    rename ::tk_popup ::savedPopup
+    proc ::tk_popup {m x y} {set ::posted $m}
+} -body {
+    set result {}
+    foreach {word label expected} [list sampleV Variable 345 sampleP Procedure 456 $path File 567] {
+	$w delete limit end
+	$w insert end $word
+	update
+	lassign [$w bbox limit+2c] x y
+	::tkcon::PopupMenu [expr {[winfo rootx $w]+$x}] [expr {[winfo rooty $w]+$y}]
+	$::posted invoke "View $label"
+	lappend result [string match *$expected* [.console.__edit1.text get 1.0 end]]
+	destroy .console.__edit1
+    }
+    set result
+} -cleanup {
+    rename ::tk_popup {}
+    rename ::savedPopup ::tk_popup
+    unset -nocomplain ::posted
+    wm withdraw .
+    removeFile sample.tcl
+    consoleCleanup
+} -result {1 1 1}
+
+test menus-1.7 {preferences and Clear operate locally} -setup {
+    set w [consoleSetup]
+} -body {
+    $w insert end previous
+    .console.mbar.prefs invoke "Show Statusbar"
+    set hidden [winfo manager .console.fstatus]
+    .console.mbar.pop.prefs invoke "Show Statusbar"
+    .console.mbar.console invoke "Clear Console"
+    list $hidden [winfo manager .console.fstatus] [$w get 1.0 end-1c] [::clear]
+} -cleanup consoleCleanup -result {{} grid {app> } host-command}
+
+
+test menus-1.8 {File menu loads a script in the active namespace and saves output} -setup {
+    namespace eval ::evaluation {}
+    set w [consoleSetup -namespace ::evaluation]
+    set ::loadPath [makeFile {set menuValue 78} input.tcl]
+    set ::savePath [makeFile {} output.txt]
+    rename ::tk_getOpenFile ::savedOpenDialog
+    rename ::tk_getSaveFile ::savedSaveDialog
+    proc ::tk_getOpenFile args {return $::loadPath}
+    proc ::tk_getSaveFile args {return $::savePath}
+} -body {
+    .console.mbar.file invoke "Load File"
+    ::tkcon::EvalCmd $w {incr menuValue}
+    .console.mbar.pop.file.save invoke Stdout
+    set channel [open $::savePath r]
+    set result [read $channel]
+    close $channel
+    list $::evaluation::menuValue [string trim $result]
+} -cleanup {
+    rename ::tk_getOpenFile {}
+    rename ::tk_getSaveFile {}
+    rename ::savedOpenDialog ::tk_getOpenFile
+    rename ::savedSaveDialog ::tk_getSaveFile
+    unset ::loadPath ::savePath
+    removeFile input.tcl
+    removeFile output.txt
+    consoleCleanup
+} -result {79 79}
 
 cleanupTests
 destroy .

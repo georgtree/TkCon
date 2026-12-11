@@ -115,7 +115,7 @@ namespace eval ::tkcon {
 #   -captureoutput 1    Route Tcl "puts" stdout/stderr from the whole application
 #                       to the console until destruction. File-channel writes
 #                       are forwarded. Native/channel-level writes are unchanged.
-#   -showmenu 1         Display a local Console menubutton; popup always available.
+#   -showmenu 1         Show the local menubar. The popup remains available.
 #   -closecommand {}    Host command prefix, called with the console frame path.
 #   -showcommand {}     Host command prefix, called with the console frame path.
 #   -hidecommand {}     Host command prefix, called with the console frame path.
@@ -396,27 +396,20 @@ proc ::tkcon::MenuButton {w m l} {
     return $w.$l
 }
 
-## ::tkcon::EmbeddedMenus - local menu and popup without standalone application actions.
+## ::tkcon::ShowMenubar - toggle the pane's menu row or the native menubar.
 ##
-proc ::tkcon::EmbeddedMenus {} {
+proc ::tkcon::ShowMenubar {} {
     variable PRIV
     variable OPT
-    set m $PRIV(menubar)
-    set PRIV(popup) $m
-    set PRIV(context) [menu $m.context -tearoff 0]
-    $m configure -tearoff 0
-    foreach {label command} [list Copy [list ::tkcon::Copy $PRIV(console)] \
-	Cut [list ::tkcon::Cut $PRIV(console)] \
-	Paste [list ::tkcon::Paste $PRIV(console)] \
-	Find [list ::tkcon::FindBox $PRIV(console)] \
-	Clear {::tkcon::clear; ::tkcon::Prompt} \
-	"Application context" {::tkcon::Context namespace ::} \
-	Close {::tkcon::EmbeddedAction close}] {
-	$m add command -label $label -command $command
-    }
-    if {$OPT(showmenu)} {
-	ttk::menubutton $PRIV(root).menu -text Console -menu $m
-	grid $PRIV(root).menu -row 0 -column 0 -columnspan 3 -sticky w
+
+    if {$OPT(embedded)} {
+	if {$OPT(showmenu)} {
+	    grid $PRIV(menubar) -row 0 -column 0 -columnspan 3 -sticky ew
+	} else {
+	    grid remove $PRIV(menubar)
+	}
+    } else {
+	$PRIV(root) configure -menu [expr {$OPT(showmenu) ? $PRIV(menubar) : {}}]
     }
 }
 
@@ -514,7 +507,6 @@ proc ::tkcon::Init {args} {
 	deadsock	0
 	debugging	0
 	displayWin	.
-	histid		0
 	find		{}
 	find,case	0
 	find,reg	0
@@ -1028,20 +1020,13 @@ proc ::tkcon::InitUI {title} {
 
     ## Menus
     ## catch against use in plugin
-    if {[catch {menu $w.mbar} PRIV(menubar)]} {
+    if {$OPT(embedded) || [catch {menu $w.mbar} PRIV(menubar)]} {
 	set PRIV(menubar) [ttk::frame $w.mbar -relief raised -borderwidth 1]
     }
 
-    if {$OPT(embedded)} {
-	EmbeddedMenus
-    } else {
-	InitMenus $PRIV(menubar) $title
-    }
+    InitMenus $PRIV(menubar) $title
     Bindings
-
-    if {$OPT(showmenu) && !$OPT(embedded)} {
-	$root configure -menu $PRIV(menubar)
-    }
+    if {$OPT(showmenu)} { ShowMenubar }
 
     grid $con  -row 1 -column 1 -sticky news
     grid $sy   -row 1 -column [expr {($OPT(scrollypos) eq "left") ? 0 : 2}] -sticky ns
@@ -1395,8 +1380,10 @@ proc ::tkcon::EvalCmd {w cmd} {
 		    set PRIV(errorInfo) "Socket-based errorInfo not available"
 		}
 	    } else {
-		set code [catch {EvalAttached $cmd} res]
-		if {$code == 1} {
+		set code [catch {EvalAttached $cmd} res options]
+		if {$code == 1 && $OPT(embedded)} {
+		    set PRIV(errorInfo) [dict get $options -errorinfo]
+		} elseif {$code == 1} {
 		    if {[catch {EvalAttached [list set errorInfo]} err]} {
 			set PRIV(errorInfo) "Error getting errorInfo:\n$err"
 		    } else {
@@ -1831,12 +1818,14 @@ proc ::tkcon::InitMenus {w title} {
     variable PRIV
     variable COLOR
 
-    if {[catch {menu $w.pop}]} {
+    set menuOpts {}
+    if {$OPT(embedded)} { set menuOpts {-tearoff 0} }
+    if {[catch {menu $w.pop {*}$menuOpts}]} {
 	ttk::label $w.label -text "Menus not available in plugin mode"
 	grid $w.label -sticky ew
 	return
     }
-    menu $w.context -disabledforeground $COLOR(disabled)
+    menu $w.context {*}$menuOpts -disabledforeground $COLOR(disabled)
     set PRIV(context) $w.context
     set PRIV(popup) $w.pop
 
@@ -1847,25 +1836,35 @@ proc ::tkcon::InitMenus {w title} {
     }
 
     foreach m [list File Console Edit Interp Prefs History Help] {
- 	set l [string tolower $m]
- 	MenuButton $w $m $l
- 	$w.pop add cascade -label $m -underline 0 -menu $w.pop.$l
+	set l [string tolower $m]
+	if {$OPT(embedded)} {
+	    ttk::menubutton $w.btn$l -text $m -menu $w.$l
+	    pack $w.btn$l -side left
+	} else {
+	    MenuButton $w $m $l
+	}
+	$w.pop add cascade -label $m -underline 0 -menu $w.pop.$l
     }
 
     ## File Menu
     ##
-    foreach m [list [menu $w.file -disabledforeground $COLOR(disabled)] \
-	    [menu $w.pop.file -disabledforeground $COLOR(disabled)]] {
+    foreach m [list [menu $w.file {*}$menuOpts -disabledforeground $COLOR(disabled)] \
+	    [menu $w.pop.file {*}$menuOpts -disabledforeground $COLOR(disabled)]] {
 	$m add command -label "Load File" -underline 0 -command ::tkcon::Load
 	$m add cascade -label "Save ..."  -underline 0 -menu $m.save
 	$m add separator
-	$m add command -label "Quit" -underline 0 -accel $PRIV(ACC)Q \
-	    -command {::tkcon::Destroy 1}
+	if {!$OPT(embedded)} {
+	    $m add command -label "Quit" -underline 0 -accel $PRIV(ACC)Q \
+	        -command {::tkcon::Destroy 1}
+	} else {
+	    $m add command -label "Close" -underline 0 -accel $PRIV(ACC)W \
+		    -command {::tkcon::EmbeddedAction close}
+	}
 
 	## Save Menu
 	##
 	set s $m.save
-	menu $s -disabledforeground $COLOR(disabled)
+	menu $s {*}$menuOpts -disabledforeground $COLOR(disabled)
 	$s add command -label "All"	-underline 0 \
 		-command {::tkcon::Save {} all}
 	$s add command -label "History"	-underline 0 \
@@ -1880,19 +1879,31 @@ proc ::tkcon::InitMenus {w title} {
 
     ## Console Menu
     ##
-    foreach m [list [menu $w.console -disabledfore $COLOR(disabled)] \
-	    [menu $w.pop.console -disabledfore $COLOR(disabled)]] {
+    foreach m [list [menu $w.console {*}$menuOpts -disabledfore $COLOR(disabled)] \
+	    [menu $w.pop.console {*}$menuOpts -disabledfore $COLOR(disabled)]] {
 	$m add command -label "$title Console"	-state disabled
-	$m add command -label "New Console" -underline 0 -accel $PRIV(ACC)$PRIV(MOD)N \
+	if {!$OPT(embedded)} {
+	    $m add command -label "New Console" -underline 0 -accel $PRIV(ACC)$PRIV(MOD)N \
 		-command ::tkcon::New
-	$m add command -label "New Tab" -underline 4 -accel $PRIV(ACC)$PRIV(MOD)T \
+	    $m add command -label "New Tab" -underline 4 -accel $PRIV(ACC)$PRIV(MOD)T \
 		-command ::tkcon::NewTab
-	$m add command -label "Close Tab" -underline 0 -accel $PRIV(ACC)W \
+	    $m add command -label "Close Tab" -underline 0 -accel $PRIV(ACC)W \
 		-command ::tkcon::DeleteTab -state disabled
-	$m add command -label "Close Console" -underline 0 -accel $PRIV(ACC)$PRIV(MOD)W \
+	    $m add command -label "Close Console" -underline 0 -accel $PRIV(ACC)$PRIV(MOD)W \
 		-command {::tkcon::Destroy 1}
+	} else {
+	    $m add command -label "Close Console" -accel $PRIV(ACC)$PRIV(MOD)W \
+		    -command {::tkcon::EmbeddedAction close}
+	}
 	$m add command -label "Clear Console" -underline 1 -accel $PRIV(ACC)L \
-		-command { clear; ::tkcon::Prompt }
+		-command {namespace eval ::tkcon {clear; Prompt}}
+	if {$OPT(embedded)} {
+	    $m add separator
+	    $m add command -label "Application context" -command {::tkcon::Context namespace ::}
+	    $m add cascade -label "Namespace" -menu $m.name
+	    menu $m.name {*}$menuOpts -postcommand [list ::tkcon::NamespaceMenu $m.name]
+	    continue
+	}
 	if {[tk windowingsystem] eq "x11"} {
 	    $m add separator
 	    $m add command -label "Make Xauth Secure" -und 5 \
@@ -1935,7 +1946,7 @@ proc ::tkcon::InitMenus {w title} {
     ## Edit Menu
     ##
     set text $PRIV(console)
-    foreach m [list [menu $w.edit] [menu $w.pop.edit]] {
+    foreach m [list [menu $w.edit {*}$menuOpts] [menu $w.pop.edit {*}$menuOpts]] {
 	$m add command -label "Copy"  -underline 0 -accel $PRIV(ACC)C \
 		-command [list ::tkcon::Copy $text]
 	$m add command -label "Cut"   -underline 2 -accel $PRIV(ACC)X \
@@ -1955,37 +1966,36 @@ proc ::tkcon::InitMenus {w title} {
     ## Interp Menu
     ##
     foreach m [list $w.interp $w.pop.interp] {
-	menu $m -disabledforeground $COLOR(disabled) \
+	menu $m {*}$menuOpts -disabledforeground $COLOR(disabled) \
 		-postcommand [list ::tkcon::InterpMenu $m]
     }
 
     ## Prefs Menu
     ##
-    foreach m [list [menu $w.prefs] [menu $w.pop.prefs]] {
+    foreach m [list [menu $w.prefs {*}$menuOpts] [menu $w.pop.prefs {*}$menuOpts]] {
 	$m add check -label "Brace Highlighting" \
 		-underline 0 -variable ::tkcon::OPT(lightbrace)
 	$m add check -label "Command Highlighting" \
 		-underline 0 -variable ::tkcon::OPT(lightcmd)
-	$m add check -label "Confirm Exit" \
-	        -underline 0 -variable ::tkcon::OPT(confirmExit)
+	if {!$OPT(embedded)} {
+	    $m add check -label "Confirm Exit" \
+	            -underline 0 -variable ::tkcon::OPT(confirmExit)
+	}
 	$m add check -label "History Substitution" \
 		-underline 0 -variable ::tkcon::OPT(subhistory)
 	$m add check -label "Hot Errors" \
 		-underline 4 -variable ::tkcon::OPT(hoterrors)
-	$m add check -label "Non-Tcl Attachments" \
+	if {!$OPT(embedded)} {
+	    $m add check -label "Non-Tcl Attachments" \
 		-underline 0 -variable ::tkcon::OPT(nontcl)
+	}
 	$m add check -label "Calculator Mode" \
 		-underline 1 -variable ::tkcon::OPT(calcmode)
 	$m add check -label "Show Multiple Matches" \
 		-underline 0 -variable ::tkcon::OPT(showmultiple)
-	if {!$PRIV(AQUA)} {
-	    $m add check -label "Show Menubar" \
-		-underline 5 -variable ::tkcon::OPT(showmenu) \
-		-command {
-		    $::tkcon::PRIV(root) configure \
-			-menu [expr {$::tkcon::OPT(showmenu) ?
-				     $::tkcon::PRIV(menubar) : {}}]
-		}
+	if {$OPT(embedded) || !$PRIV(AQUA)} {
+	    $m add check -label "Show Menubar" -underline 5 \
+		    -variable ::tkcon::OPT(showmenu) -command ::tkcon::ShowMenubar
 	}
 	$m add check -label "Show Statusbar" \
 	    -underline 5 -variable ::tkcon::OPT(showstatusbar) \
@@ -1999,7 +2009,7 @@ proc ::tkcon::InitMenus {w title} {
 
 	## Scrollbar Menu
 	##
-	set m [menu $m.scroll]
+	set m [menu $m.scroll {*}$menuOpts]
 	$m add radio -label "Left" -value left \
 		-variable ::tkcon::OPT(scrollypos) \
 		-command { grid configure $::tkcon::PRIV(scrolly) -column 0 }
@@ -2011,17 +2021,19 @@ proc ::tkcon::InitMenus {w title} {
     ## History Menu
     ##
     foreach m [list $w.history $w.pop.history] {
-	menu $m -disabledforeground $COLOR(disabled) \
+	menu $m {*}$menuOpts -disabledforeground $COLOR(disabled) \
 		-postcommand [list ::tkcon::HistoryMenu $m]
     }
 
     ## Help Menu
     ##
-    foreach m [list [menu $w.help] [menu $w.pop.help]] {
+    foreach m [list [menu $w.help {*}$menuOpts] [menu $w.pop.help {*}$menuOpts]] {
 	$m add command -label "About " -underline 0 -accel F1 \
 		-command ::tkcon::About
-	$m add command -label "Retrieve Latest Version" -underline 0 \
-		-command ::tkcon::Retrieve -state disabled
+	if {!$OPT(embedded)} {
+	    $m add command -label "Retrieve Latest Version" -underline 0 \
+		    -command ::tkcon::Retrieve -state disabled
+	}
 	if {![catch {package require ActiveTcl} ver]} {
 	    set cmd ""
 	    if {$::tcl_platform(platform) eq "windows"} {
@@ -2063,11 +2075,11 @@ proc ::tkcon::HistoryMenu m {
     variable PRIV
 
     if {![winfo exists $m]} return
+    # Rebuild both menus independently, even if the history ID is unchanged.
     set id [EvalSlave history nextid]
-    if {$PRIV(histid)==$id} return
-    set PRIV(histid) $id
+    set first [expr {$id-10}]
     $m delete 0 end
-    while {($id>1) && ($id>$PRIV(histid)-10) && \
+    while {($id>1) && ($id>$first) && \
 	    ![catch {EvalSlave history event [incr id -1]} tmp]} {
 	set lbl $tmp
 	if {[string len $lbl]>32} { set lbl [string range $tmp 0 28]... }
@@ -2091,6 +2103,13 @@ proc ::tkcon::InterpMenu w {
     if {![winfo exists $w]} return
     $w delete 0 end
     foreach {app type} [Attach] break
+    if {$OPT(embedded)} {
+	$w add command -label $PRIV(contextlabel) -state disabled
+	$w add separator
+	$w add command -label "Show Last Error" -command {::tkcon::tkcon error}
+	$w add command -label "Manage Packages" -command [list ::tkcon::InterpPkgs {} slave]
+	return
+    }
     $w add command -label "[string toupper $type]: $app" -state disabled
     if {($OPT(nontcl) && $type eq "interp") || $PRIV(deadapp)} {
 	$w add separator
@@ -2181,11 +2200,13 @@ proc ::tkcon::InterpPkgs {app type} {
 
     # just in case stuff has been added to the auto_path
     # we have to make sure that the errorInfo doesn't get screwed up
-    EvalAttached {
-	set __tkcon_error $errorInfo
-	catch {package require bogus-package-name}
-	set errorInfo ${__tkcon_error}
-	unset __tkcon_error
+    if {!$::tkcon::OPT(embedded)} {
+	EvalAttached {
+	    set __tkcon_error $errorInfo
+	    catch {package require bogus-package-name}
+	    set errorInfo ${__tkcon_error}
+	    unset __tkcon_error
+	}
     }
     # get all packages loaded into current interp
     foreach pkg [EvalAttached [list info loaded {}]] {
@@ -2342,6 +2363,7 @@ proc ::tkcon::NamespaceMenu m {
     ## Same command as for ::tkcon::AttachMenu items
     set cmd {::tkcon::RePrompt \n [::tkcon::CmdGet $::tkcon::PRIV(console)]}
 
+    if {$OPT(embedded)} { set cmd {} }
     set names [lsort [Namespaces ::]]
     if {[llength $names] > $OPT(maxmenu)} {
 	$m add command -label "Attached to $PRIV(namesp)" -state disabled
@@ -2405,7 +2427,9 @@ proc ::tkcon::NamespacesList {names} {
     bind $f.names <Double-1> {
 	## Catch in case the namespace disappeared on us
 	catch { ::tkcon::AttachNamespace [%W get [%W nearest %y]] }
-	::tkcon::RePrompt "\n" [::tkcon::CmdGet $::tkcon::PRIV(console)]
+	if {!$::tkcon::OPT(embedded)} {
+	    ::tkcon::RePrompt "\n" [::tkcon::CmdGet $::tkcon::PRIV(console)]
+	}
 	destroy [winfo toplevel %W]
     }
 }
@@ -2544,10 +2568,8 @@ proc ::tkcon::Find {w str args} {
 #
 proc ::tkcon::fontchooserSelect {} {
     variable PRIV
-    set root $PRIV(root)
-
+    set root [winfo toplevel $PRIV(root)]
     set font [tkcon font]
-    set root [winfo toplevel $root]
     set title [wm title $root]
     tk fontchooser configure -parent $root -title [format "Select %s Console Font" $title] \
 	-font $font -command [list ::tkcon::fontchooserHandler]
@@ -2733,7 +2755,10 @@ proc ::tkcon::AttachNamespace { name } {
     variable PRIV
     variable OPT
 
-    if {$OPT(embedded)} { return [Context namespace $name] }
+    if {$OPT(embedded)} {
+	if {$name eq "Main"} { set name :: }
+	return [Context namespace $name]
+    }
 
     # We could enable 'socket' bound Tcl interps, but we'd have to create
     # a return listening socket
@@ -3499,7 +3524,9 @@ proc ::tkcon::HighlightError w {
 	foreach {w0 w1} $what {c0 c1} $cmd {break}
 	set what [string range $info $w0 $w1]
 	set cmd  [string range $info $c0 $c1]
-	if {[string match *::* $cmd]} {
+	if {$OPT(embedded)} {
+	    set res [EvalAttached [list ::info procs $cmd]]
+	} elseif {[string match *::* $cmd]} {
 	    set res [uplevel 1 ::tkcon::EvalOther $app namespace eval \
 		    [list [namespace qualifiers $cmd] \
 		    [list ::info procs [namespace tail $cmd]]]]
@@ -3528,7 +3555,9 @@ proc ::tkcon::HighlightError w {
 	set start [$w index $ix+${numc}c]
 	# +1c to avoid the first quote
 	set cmd [$w get $ix+1c $start]
-	if {[string match *::* $cmd]} {
+	if {$OPT(embedded)} {
+	    set res [EvalAttached [list ::info procs $cmd]]
+	} elseif {[string match *::* $cmd]} {
 	    set res [uplevel 1 ::tkcon::EvalOther $app namespace eval \
 		    [list [namespace qualifiers $cmd] \
 		    [list ::info procs [namespace tail $cmd]]]]
@@ -4294,6 +4323,12 @@ proc tkcon_gets args {
     return $data
 }
 
+## ::tkcon::EvalEditor - send editor text to the currently selected context.
+##
+proc ::tkcon::EvalEditor {text} {
+    EvalAttached [$text get 1.0 end-1c]
+}
+
 ## edit - opens a file/proc/var for reading/editing
 ##
 # Arguments:
@@ -4326,6 +4361,25 @@ proc edit {args} {
     }
 
     set word [lindex $args 0]
+    if {$OPT(embedded)} {
+	# Resolve names before opening a window. Use the private dump helper
+	# without installing commands or temporary variables in the host.
+	switch -glob -- $opts(-type) {
+	    proc* {
+		set name [::tkcon::EvalAttached [list namespace which -command $word]]
+		set data [::tkcon::dump proc -- $name]
+	    }
+	    var* {
+		set data [::tkcon::EvalAttached [list ::tkcon::dump var -- $word]]
+	    }
+	    file {
+		set channel [open $word r]
+		set code [catch {read $channel} data options]
+		close $channel
+		if {$code} { return -options $options $data }
+	    }
+	}
+    }
     if {$opts(-type) eq {}} {
 	if {[llength [::tkcon::EvalOther $app $type info commands [list $word]]]} {
 	    set opts(-type) "proc"
@@ -4346,6 +4400,7 @@ proc edit {args} {
     append w $i
     toplevel $w
     wm withdraw $w
+    if {$OPT(embedded)} { wm transient $w [winfo toplevel $PRIV(root)] }
     if {[string length $word] > 20} {
 	wm title $w "[string range $word 0 16]... - tkcon Edit"
     } else {
@@ -4407,23 +4462,32 @@ proc edit {args} {
     ## Send To Menu
     ##
     set m [menu [::tkcon::MenuButton $menu "Send To..." send]]
-    $m add command -label "Send To $app" -underline 0 \
-	-command "::tkcon::EvalOther [list $app] $type \
-		eval \[$w.text get 1.0 end-1c\]"
-    set other [tkcon attach]
-    if {[string compare $other [list $app $type]]} {
-	$m add command -label "Send To [lindex $other 0]" \
-	    -command "::tkcon::EvalOther $other \
+    if {$OPT(embedded)} {
+	$m add command -label "Current context" \
+		-command [list ::tkcon::EvalEditor $w.text]
+    } else {
+	$m add command -label "Send To $app" -underline 0 \
+	    -command "::tkcon::EvalOther [list $app] $type \
 		    eval \[$w.text get 1.0 end-1c\]"
+	set other [tkcon attach]
+	if {[string compare $other [list $app $type]]} {
+	    $m add command -label "Send To [lindex $other 0]" \
+		-command "::tkcon::EvalOther $other \
+			eval \[$w.text get 1.0 end-1c\]"
+	}
     }
-
     grid $w.text - $w.sy -sticky news
     grid $w.sx - -sticky ew
     grid columnconfigure $w 0 -weight 1
     grid columnconfigure $w 1 -weight 1
     grid rowconfigure $w 0 -weight 1
 
+    if {[info exists data]} { set opts(-type) embedded }
     switch -glob -- $opts(-type) {
+	embedded {
+	    $w.text insert 1.0 $data
+	    ::tkcon::Highlight $w.text tcl
+	}
 	proc*	{
 	    $w.text insert 1.0 \
 		    [::tkcon::EvalOther $app $type dump proc [list $word]]
@@ -6076,10 +6140,6 @@ proc ::tkcon::PopupMenu {X Y} {
     variable PRIV
     variable OPT
 
-    if {$OPT(embedded)} {
-	tk_popup $PRIV(popup) $X $Y
-	return
-    }
     set w $PRIV(console)
     if {[string compare $w [winfo containing $X $Y]]} {
 	tk_popup $PRIV(popup) $X $Y
@@ -6126,7 +6186,16 @@ proc ::tkcon::PopupMenu {X Y} {
 	    }
 	}
     }
-    if {![info exists type] || ![info exists word]} {
+    if {$OPT(embedded) && [info exists word]} {
+	# Only offer procedure inspection for a Tcl procedure, including when
+	# a command tag identifies an alias or a native command.
+	set type {}
+	if {[EvalAttached [list namespace which -command $word]] ne "" &&
+		![catch {EvalAttached [list info body $word]}]} { lappend type proc }
+	if {[EvalAttached [list info exists $word]]} { lappend type var }
+	if {[file isfile $word]} { lappend type file }
+    }
+    if {![info exists type] || ![llength $type] || ![info exists word]} {
 	tk_popup $PRIV(popup) $X $Y
 	return
     }
