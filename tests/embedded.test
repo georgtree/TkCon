@@ -1,0 +1,380 @@
+package require tcltest 2
+namespace import ::tcltest::*
+package require Tk
+wm withdraw .
+
+# Loading must not replace application helpers or temporary global variables.
+set originalUnknown [info body ::unknown]
+set originalGets [info commands ::gets]
+set originalExit [info commands ::exit]
+set originalInteractive $::tcl_interactive
+set originalKeep [history keep]
+foreach name {clear edit echo tkcon more less ls} {
+    proc ::$name args { return host-command }
+}
+set pkg host-pkg
+set file host-file
+set name host-name
+set version host-version
+namespace eval ::tkcon { variable OPT; set OPT(embedded) 1 }
+source [file join [file dirname [info script]] .. tkcon.tcl]
+
+proc consoleSetup {args} {
+    ::tkcon::Embed .console -captureoutput 0 {*}$args
+    pack .console -fill both -expand 1
+    update idletasks
+    return $::tkcon::PRIV(console)
+}
+proc consoleCleanup {} {
+    catch {destroy .console}
+    catch {destroy .second}
+    catch {namespace delete ::evaluation}
+    catch {::evaluator destroy}
+    unset -nocomplain ::answer ::captured ::actions
+}
+
+test embedded-1.1 {source preserves host helpers and unknown} -body {
+    list [expr {[info body ::unknown] eq $originalUnknown}] \
+	[clear] [edit] [echo] [tkcon] [more] [less] [ls]
+} -result {1 host-command host-command host-command host-command host-command host-command host-command}
+
+test embedded-1.2 {source preserves host globals} -body {
+    list $pkg $file $name $version $::tcl_interactive
+} -result [list host-pkg host-file host-name host-version $originalInteractive]
+
+test embedded-2.1 {frame creation preserves host wm configuration and focus} -setup {
+    menu .hostmenu
+    . configure -menu .hostmenu
+    wm title . Host
+    wm protocol . WM_DELETE_WINDOW {set ::hostClosed 1}
+    entry .entry
+    focus .entry
+    set before [list [wm title .] [wm state .] [wm protocol . WM_DELETE_WINDOW] \
+	[. cget -menu] [wm grid .] [focus]]
+} -body {
+    set w [consoleSetup]
+    list [winfo class .console] [winfo toplevel .console] [$w cget -setgrid] \
+	[expr {$before eq [list [wm title .] [wm state .] \
+	[wm protocol . WM_DELETE_WINDOW] [. cget -menu] [wm grid .] [focus]]}]
+} -cleanup {
+    consoleCleanup
+    destroy .entry .hostmenu
+} -result {TFrame . 0 1}
+
+test embedded-2.2 {initialization preserves interpreter policy} -setup {
+    consoleSetup
+} -body {
+    list [expr {$::tcl_interactive == $originalInteractive}] \
+	[expr {[history keep] == $originalKeep}] \
+	[info commands ::tkcon_tcl_gets] [info commands ::tkcon::FinalExit] \
+	[interp slaves] [::tkcon::Context]
+} -cleanup consoleCleanup -result {1 1 {} {} {} {namespace ::}}
+
+test embedded-2.3 {only one live instance; rejected creation leaves it usable} -setup {
+    consoleSetup
+} -body {
+    set code [catch {::tkcon::Embed .second} msg]
+    list $code $msg [winfo exists .second] [::tkcon::EvalAttached {expr {6*7}}]
+} -cleanup consoleCleanup -result {1 {an embedded TkCon console already exists} 0 42}
+
+test embedded-2.4 {invalid options do not create widgets or capture output} -body {
+    set results {}
+    foreach args {{-bad 1} {-showmenu maybe} {-namespace ::missing} {-object ::missing} {-showmenu}} {
+	lappend results [catch {::tkcon::Embed .console {*}$args}] [winfo exists .console]
+    }
+    lappend results [info commands ::tkcon::HostPuts]
+} -cleanup consoleCleanup -result {1 0 1 0 1 0 1 0 1 0 {}}
+
+test embedded-2.5 {existing frame is never destroyed by rejected Embed} -setup {
+    frame .console
+} -body {
+    list [catch {::tkcon::Embed .console}] [winfo class .console]
+} -cleanup consoleCleanup -result {1 Frame}
+
+test embedded-3.1 {console evaluation modifies the application interpreter} -setup {
+    set w [consoleSetup]
+} -body {
+    ::tkcon::EvalCmd $w {set ::answer 42}
+    list $::answer [string match {*42*app>*} [$w get 1.0 end]] \
+	[history event [expr {[history nextid]-1}]]
+} -cleanup consoleCleanup -result {42 1 {set ::answer 42}}
+
+test embedded-3.2 {namespace execution, completion and prompt switch together} -setup {
+    namespace eval ::evaluation { variable voltage 12; proc waveform {} {return trace} }
+    set w [consoleSetup]
+} -body {
+    ::tkcon::Context namespace ::evaluation
+    set pcode [catch {::tkcon::ExpandProcname wavef} procname]
+    set vcode [catch {::tkcon::ExpandVariable volt} varname]
+    ::tkcon::EvalCmd $w {incr voltage}
+    list [::tkcon::EvalAttached {namespace current}] $::evaluation::voltage \
+	$pcode $procname $vcode $varname [string match {*::evaluation>*} [$w get 1.0 end]]
+} -cleanup consoleCleanup -result {::evaluation 13 3 waveform 3 voltage 1}
+
+test embedded-3.3 {TclOO object variables and my methods are accessible} -setup {
+    oo::object create ::evaluator
+    oo::objdefine ::evaluator method value {} { my variable voltage; return $voltage }
+    namespace eval [info object namespace ::evaluator] {set voltage 24}
+    set w [consoleSetup -object ::evaluator]
+} -body {
+    list [::tkcon::Context] [::tkcon::EvalAttached {my value}] \
+	[::tkcon::EvalAttached {incr voltage}] [::evaluator value] [interp slaves]
+} -cleanup consoleCleanup -result {{object ::evaluator} 24 25 25 {}}
+
+test embedded-3.4 {switching preserves pending input and transcript} -setup {
+    namespace eval ::evaluation {}
+    set w [consoleSetup]
+    ::tkcon::EvalCmd $w {expr {21*2}}
+    $w insert end {set pending }
+    set before [$w get 1.0 end]
+} -body {
+    ::tkcon::Context namespace ::evaluation
+    ::tkcon::Context namespace ::
+    list [::tkcon::CmdGet $w] [expr {$before eq [$w get 1.0 end]}]
+} -cleanup consoleCleanup -result {{set pending } 1}
+
+test embedded-3.5 {deleted object errors without recreating its namespace} -setup {
+    oo::object create ::evaluator
+    set ns [info object namespace ::evaluator]
+    consoleSetup -object ::evaluator
+    ::evaluator destroy
+} -body {
+    set code [catch {::tkcon::EvalAttached {set resurrected 1}} msg]
+    list $code [string match {*no longer exists*} $msg] \
+	[namespace exists $ns] [::tkcon::Context] [info exists ::resurrected]
+} -cleanup consoleCleanup -result {1 1 0 {namespace ::} 0}
+
+test embedded-3.6 {deleted namespace errors and resets execution context} -setup {
+    namespace eval ::evaluation {}
+    consoleSetup -namespace ::evaluation
+    namespace delete ::evaluation
+} -body {
+    list [catch {::tkcon::EvalAttached {set x 1}}] \
+	[namespace exists ::evaluation] [::tkcon::Context]
+} -cleanup consoleCleanup -result {1 0 {namespace ::}}
+
+test embedded-3.7 {evaluation errors retain error code and stack} -setup {
+    namespace eval ::evaluation {proc fail {} {return -code error -errorcode {APP TEST} broken}}
+    consoleSetup -namespace ::evaluation
+} -body {
+    set code [catch {::tkcon::EvalAttached fail} msg opts]
+    list $code $msg [dict get $opts -errorcode] \
+	[string match {*fail*} [dict get $opts -errorinfo]]
+} -cleanup consoleCleanup -result {1 broken {APP TEST} 1}
+
+test embedded-3.8 {namespace selection rejects nonexistent targets atomically} -setup {
+    namespace eval ::evaluation {}
+    consoleSetup -namespace ::evaluation
+} -body {
+    list [catch {::tkcon::Context namespace ::doesNotExist}] [::tkcon::Context]
+} -cleanup consoleCleanup -result {1 {namespace ::evaluation}}
+
+test embedded-4.1 {puts captures stdout/stderr and forwards file output} -setup {
+    set w [consoleSetup -captureoutput 1]
+    set f [open [makeFile {} output.txt] w+]
+} -body {
+    puts -nonewline hello
+    puts stdout world
+    puts stderr trouble
+    puts $f filedata
+    seek $f 0
+    list [expr {[string first "helloworld\ntrouble\n" [$w get 1.0 end]] >= 0}] \
+	[read $f] [llength [$w tag ranges stderr]]
+} -cleanup {
+    close $f
+    consoleCleanup
+    removeFile output.txt
+} -result {1 {filedata
+} 2}
+
+test embedded-4.2 {destruction restores application puts wrapper} -setup {
+    rename ::puts ::savedPuts
+    proc ::puts args {lappend ::captured $args; return wrapper}
+    set ::captured {}
+    consoleSetup -captureoutput 1
+} -body {
+    puts console-only
+    destroy .console
+    set result [puts host-only]
+    list $result $::captured [info commands ::tkcon::HostPuts]
+} -cleanup {
+    consoleCleanup
+    rename ::puts {}
+    rename ::savedPuts ::puts
+} -result {wrapper host-only {}}
+
+test embedded-4.3 {capture opt-out preserves puts identity} -setup {
+    set before [namespace origin ::puts]
+    consoleSetup -captureoutput 0
+} -body {
+    list [expr {$before eq [namespace origin ::puts]}] [info commands ::tkcon::HostPuts]
+} -cleanup consoleCleanup -result {1 {}}
+
+test embedded-5.1 {close callback receives frame and may keep it alive} -setup {
+    set ::actions {}
+    consoleSetup -closecommand {lappend ::actions}
+} -body {
+    ::tkcon::EmbeddedAction close
+    list $::actions [winfo exists .console]
+} -cleanup consoleCleanup -result {.console 1}
+
+test embedded-5.2 {show/hide requests leave host geometry under host control} -setup {
+    set ::actions {}
+    consoleSetup -showcommand {lappend ::actions show} -hidecommand {lappend ::actions hide}
+    set before [wm state .]
+} -body {
+    ::tkcon::tkcon hide
+    ::tkcon::tkcon show
+    list $::actions [expr {$before eq [wm state .]}] [winfo manager .console]
+} -cleanup consoleCleanup -result {{hide .console show .console} 1 pack}
+
+test embedded-5.3 {default Close destroys only the console and cancels GC} -setup {
+    consoleSetup -captureoutput 1
+    set timer $::tkcon::PRIV(gcafter)
+} -body {
+    ::tkcon::EmbeddedAction close
+    list [winfo exists .] [winfo exists .console] \
+	[expr {$timer ni [after info]}] [info commands ::tkcon::HostPuts]
+} -cleanup consoleCleanup -result {1 0 1 {}}
+
+test embedded-5.4 {direct parent destruction permits fresh creation} -setup {
+    frame .parent
+    ::tkcon::Embed .parent.console
+} -body {
+    destroy .parent
+    consoleSetup
+    list [::tkcon::Context] [llength $::tkcon::PRIV(tabs)] [interp slaves]
+} -cleanup consoleCleanup -result {{namespace ::} 1 {}}
+
+test embedded-5.5 {close shortcut cannot exit the host application} -setup {
+    set w [consoleSetup]
+} -body {
+    event generate $w <<TkCon_Exit>>
+    list [winfo exists .] [winfo exists .console]
+} -cleanup consoleCleanup -result {1 0}
+
+test embedded-5.6 {new tabs and foreign interpreters are rejected} -setup {
+    consoleSetup
+} -body {
+    list [catch {::tkcon::NewTab}] [catch {::tkcon::Attach foreign}] [interp slaves]
+} -cleanup consoleCleanup -result {1 1 {}}
+
+test embedded-5.7 {pending brace highlight is safe after destruction} -setup {
+    set w [consoleSetup]
+    set ::backgroundErrors {}
+    proc bgerror msg {lappend ::backgroundErrors $msg}
+    set ::tkcon::OPT(blinktime) 1
+} -body {
+    ::tkcon::Blink $w 1.0 end
+    destroy .console
+    after 10 {set ::done 1}
+    vwait ::done
+    set ::backgroundErrors
+} -cleanup {
+    consoleCleanup
+    rename bgerror {}
+    unset -nocomplain ::done ::backgroundErrors
+} -result {}
+
+test embedded-5.8 {private fonts do not change host TkCon-named fonts} -setup {
+    font create tkconfixed -size 17
+    consoleSetup
+} -body {
+    ::tkcon::ResizeUp
+    set owned [::tkcon::FontName tkconfixed]
+    destroy .console
+    list [font actual tkconfixed -size] [expr {$owned in [font names]}]
+} -cleanup {
+    consoleCleanup
+    font delete tkconfixed
+} -result {17 0}
+
+test embedded-5.9 {local menu is optional and popup remains usable} -setup {
+    consoleSetup -showmenu 0
+} -body {
+    list [winfo exists .console.menu] [.console.mbar type 0] [.console.mbar entrycget end -label]
+} -cleanup consoleCleanup -result {0 command Close}
+
+test embedded-6.1 {Find dialog belongs to the host and closes with its pane} -setup {
+    set w [consoleSetup]
+} -body {
+    ::tkcon::FindBox $w
+    set parent [wm transient .console.find]
+    destroy .console
+    list $parent [winfo exists .console.find] [winfo exists .]
+} -cleanup consoleCleanup -result {. 0 1}
+
+test embedded-6.2 {error stack editor works without standalone menus} -setup {
+    set w [consoleSetup]
+} -body {
+    ::tkcon::EvalCmd $w {error broken}
+    ::tkcon::edit -type error -- $::tkcon::PRIV(errorInfo)
+    set viewer .console.__edit1
+    list [winfo exists $viewer] \
+	[string match {*broken*} [$viewer.text get 1.0 end]]
+} -cleanup consoleCleanup -result {1 1}
+
+test embedded-6.3 {close during multiline input stops subsequent execution} -setup {
+    set w [consoleSetup]
+    $w insert end {::tkcon::EmbeddedAction close
+set ::shouldNotRun 1
+}
+} -body {
+    ::tkcon::Eval $w
+    list [winfo exists .console] [info exists ::shouldNotRun]
+} -cleanup {
+    consoleCleanup
+    unset -nocomplain ::shouldNotRun
+} -result {0 0}
+
+test embedded-6.4 {default show and hide events can be handled by the host} -setup {
+    consoleSetup
+    set ::actions {}
+    bind .console <<TkConShow>> {lappend ::actions show}
+    bind .console <<TkConHide>> {lappend ::actions hide}
+} -body {
+    ::tkcon::EmbeddedAction show
+    ::tkcon::EmbeddedAction hide
+    set ::actions
+} -cleanup consoleCleanup -result {show hide}
+
+test embedded-6.5 {recreation under a different parent uses fresh private fonts} -setup {
+    set ::tkcon::OPT(font) {}
+    consoleSetup
+    destroy .console
+    ::tkcon::Embed .second -captureoutput 0
+} -body {
+    list [$::tkcon::PRIV(console) cget -font] [::tkcon::FontName tkconfixed]
+} -cleanup consoleCleanup -result {::tkcon::font:.second:tkconfixed ::tkcon::font:.second:tkconfixed}
+
+test embedded-6.6 {failed construction leaves no timers or console state} -body {
+    set before [after info]
+    set code [catch {::tkcon::Embed .missing.child}]
+    list $code [info exists ::tkcon::PRIV(console)] [expr {$before eq [after info]}]
+} -cleanup consoleCleanup -result {1 0 1}
+
+
+test embedded-6.7 {Clear shortcut uses private helper and preserves pending input} -setup {
+    set w [consoleSetup]
+    ::tkcon::EvalCmd $w {expr {12345}}
+    $w insert end {set pending }
+} -body {
+    event generate $w <<TkCon_Clear>>
+    list [expr {[string first 12345 [$w get 1.0 end]] < 0}] \
+	[::tkcon::CmdGet $w] [::clear]
+} -cleanup consoleCleanup -result {1 {set pending } host-command}
+
+test embedded-6.8 {completion and Return bindings use selected namespace} -setup {
+    namespace eval ::evaluation {proc waveform {} {set ::answer completed}}
+    set w [consoleSetup -namespace ::evaluation]
+    $w insert end wavef
+} -body {
+    event generate $w <<TkCon_Expand>>
+    set command [string trim [::tkcon::CmdGet $w]]
+    event generate $w <<TkCon_Eval>>
+    list $command $::answer
+} -cleanup consoleCleanup -result {waveform completed}
+
+
+cleanupTests
+destroy .

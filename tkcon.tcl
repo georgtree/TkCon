@@ -56,18 +56,17 @@ package require Tk 8.5-
 # We need to load some package to get what's available, and we
 # choose ctext because we'll use it if it's available in the editor
 catch {package require ctext}
-foreach pkg [info loaded {}] {
-    set file [lindex $pkg 0]
-    set name [lindex $pkg 1]
-    if {![catch {set version [package require $name]}]} {
-	if {[package ifneeded $name $version] eq ""} {
-	    package ifneeded $name $version [list load $file $name]
+apply {{} {
+    foreach pkg [info loaded {}] {
+	set file [lindex $pkg 0]
+	set name [lindex $pkg 1]
+	if {![catch {set version [package require $name]}]} {
+	    if {[package ifneeded $name $version] eq ""} {
+		package ifneeded $name $version [list load $file $name]
+	    }
 	}
     }
-}
-
-# Unset temporary global vars
-catch {unset pkg file name version}
+}}
 
 # Initialize the ::tkcon namespace
 #
@@ -78,6 +77,7 @@ namespace eval ::tkcon {
     # The OPT variable is an array containing most of the optional
     # info to configure.  COLOR has the color data.
     variable OPT
+    if {![info exists OPT(embedded)]} { set OPT(embedded) 0 }
     variable COLOR
 
     # PRIV is used for internal data that only tkcon should fiddle with.
@@ -89,6 +89,335 @@ namespace eval ::tkcon {
     set PRIV(MOD)	[expr {$PRIV(AQUA) ? "Shift-" : "Shift+"}]
 
     variable EXPECT 0
+}
+
+# Embedded console API (one instance per interpreter).
+#
+# Select embedded loading BEFORE sourcing this file or requiring tkcon:
+#   namespace eval ::tkcon { variable OPT; set OPT(embedded) 1 }
+#   source tkcon.tcl
+#   ::tkcon::Embed .pane.console
+#   pack .pane.console -fill both -expand 1
+#
+# Embed creates a new frame; its parent must already exist. The host owns
+# geometry management. All evaluation uses the host interpreter, initially ::.
+#   ::tkcon::Context namespace ::someNamespace
+#   ::tkcon::Context object $evaluator
+#   ::tkcon::Context namespace ::
+# Context changes affect execution, completion and the prompt. Object mode
+# evaluates in the TclOO object namespace; it does not alias public methods.
+# This is unrestricted application access, not an interpreter sandbox. An
+# explicit "exit" entered by the user retains its normal application meaning.
+#
+# Embed options (pairs):
+#   -namespace ::       Existing evaluation namespace (exclusive with -object).
+#   -object {}          Existing TclOO object whose namespace will be used.
+#   -captureoutput 1    Route Tcl "puts" stdout/stderr from the whole application
+#                       to the console until destruction. File-channel writes
+#                       are forwarded. Native/channel-level writes are unchanged.
+#   -showmenu 1         Display a local Console menubutton; popup always available.
+#   -closecommand {}    Host command prefix, called with the console frame path.
+#   -showcommand {}     Host command prefix, called with the console frame path.
+#   -hidecommand {}     Host command prefix, called with the console frame path.
+# Without a close callback, Close destroys the console frame. Without show/hide
+# callbacks, <<TkConShow>> / <<TkConHide>> are generated on the frame; the host
+# decides how to select a tab, show a hidden pane, etc. No host wm settings change.
+# Use ::tkcon::EmbeddedAction close|show|hide to request these operations.
+# ::tkcon::tkcon provides the legacy console API in embedded mode; no global
+# tkcon, clear, edit, unknown, etc. commands are installed. Loading mode is fixed
+# for the lifetime of the sourced package. Destroy and recreate with Embed as
+# needed. Host rc files/history files are not read or written. Command history
+# uses the application's existing Tcl history without changing its retention.
+# gets, exit and tcl_interactive are not replaced. As with ordinary Tcl code,
+# long evaluations block the GUI unless they explicitly yield to the event loop.
+
+## ::tkcon::Embed - create an unmanaged console frame in the host interpreter.
+# ARGS: w - new frame pathname; args - option/value pairs documented above.
+# RETURNS: the console frame pathname.
+##
+proc ::tkcon::Embed {w args} {
+    variable OPT
+    variable PRIV
+
+    if {!$OPT(embedded)} {
+	error "set ::tkcon::OPT(embedded) to 1 before loading tkcon"
+    }
+    if {[info exists PRIV(console)] && [winfo exists $PRIV(console)]} {
+	error "an embedded TkCon console already exists"
+    }
+    if {[winfo exists $w]} { error "window \"$w\" already exists" }
+    if {[llength $args] % 2} { error "expected option/value pairs" }
+    array set options {
+	-namespace :: -object {} -captureoutput 1 -showmenu 1
+	-closecommand {} -showcommand {} -hidecommand {}
+    }
+    foreach {key value} $args {
+	if {![info exists options($key)]} { error "unknown option \"$key\"" }
+	set options($key) $value
+    }
+    foreach key {-captureoutput -showmenu} {
+	if {![string is boolean -strict $options($key)]} {
+	    error "expected boolean for $key"
+	}
+    }
+    foreach key {-closecommand -showcommand -hidecommand} {
+	llength $options($key)
+    }
+    if {$options(-object) ne "" && [dict exists $args -namespace]} {
+	error "-object and -namespace are mutually exclusive"
+    }
+    set ns $options(-namespace)
+    if {$options(-object) ne ""} {
+	set options(-object) [uplevel 1 [list namespace which -command $options(-object)]]
+	set ns [info object namespace $options(-object)]
+    }
+    if {![namespace exists $ns]} { error "unknown namespace \"$ns\"" }
+    set ns [namespace eval $ns {namespace current}]
+    if {[llength [info commands ::tkcon::HostPuts]]} {
+	error "previous output capture is still in use"
+    }
+    set PRIV(root) $w
+    set PRIV(tabs) {}
+    set PRIV(contextkind) namespace
+    set PRIV(contexttarget) ::
+    set PRIV(namesp) ::
+    set PRIV(contextlabel) app
+    set PRIV(title) TkCon
+    if {[info exists OPT(font)] && [string match ::tkcon::font:* $OPT(font)]} {
+	set OPT(font) {}
+    }
+    set OPT(showmenu) $options(-showmenu)
+    set OPT(exec) {}
+    set OPT(overrideexit) 0
+    set OPT(usehistory) 0
+    set OPT(gets) {}
+    set OPT(edit) ::tkcon::edit
+    foreach action {close show hide} {
+	set PRIV(${action}command) $options(-${action}command)
+    }
+    set code [catch {
+	Init
+	if {$options(-object) ne ""} {
+	    Context object $options(-object)
+	} else {
+	    Context namespace $ns
+	}
+	if {$options(-captureoutput)} {
+	    if {[llength [info commands ::tkcon::HostPuts]]} {
+		error "previous output capture is still in use"
+	    }
+	    rename ::puts ::tkcon::HostPuts
+	    interp alias {} ::puts {} ::tkcon::EmbeddedPuts
+	}
+    } result opts]
+    if {$code} {
+	if {[winfo exists $w]} { destroy $w }
+	EmbeddedDestroyed $w $w
+	return -options $opts $result
+    }
+    return $w
+}
+
+## ::tkcon::EmbeddedInit - initialize the shared console UI without application startup.
+##
+proc ::tkcon::EmbeddedInit {} {
+    variable PRIV
+    variable OPT
+
+    if {![info exists PRIV(contextkind)]} { error "use ::tkcon::Embed to create an embedded console" }
+    set PRIV(name) {}
+    set PRIV(app) {}
+    set PRIV(appname) {}
+    set PRIV(apptype) slave
+    set PRIV(promptready) 0
+    interp alias {} ::tkcon::EvalAttached {} ::tkcon::EmbeddedEval
+    interp alias {} ::tkcon::Slave {} interp eval
+    InitUI Main
+    bind $PRIV(root) <Destroy> [list ::tkcon::EmbeddedDestroyed $PRIV(root) %W]
+    # One context indicator replaces the standalone interpreter tab selector.
+    grid remove $PRIV(tabframe) $PRIV(X)
+    ttk::label $PRIV(statusbar).context -textvariable ::tkcon::PRIV(contextlabel)
+    grid $PRIV(statusbar).context -row 0 -column 1 -sticky w
+    set PRIV(promptready) 1
+    Prompt
+}
+
+## ::tkcon::Context - query or select the embedded evaluation context.
+# ARGS: no arguments to query; otherwise namespace name or object objectCommand.
+# RETURNS: a two-element list identifying the selected kind and target.
+##
+proc ::tkcon::Context {args} {
+    variable PRIV
+    variable OPT
+
+    if {!$OPT(embedded) || ![info exists PRIV(console)] ||
+	![winfo exists $PRIV(console)]} { error "no embedded console exists" }
+    if {![llength $args]} {
+	return [list $PRIV(contextkind) $PRIV(contexttarget)]
+    }
+    if {[llength $args] != 2} { error "expected namespace name or object objectCommand" }
+    lassign $args kind target
+    switch -- $kind {
+	namespace {
+	    if {![namespace exists $target]} { error "unknown namespace \"$target\"" }
+	    set ns [namespace eval $target {namespace current}]
+	    set target $ns
+	    set label [expr {$ns eq "::" ? "app" : $ns}]
+	}
+	object {
+	    set target [uplevel 1 [list namespace which -command $target]]
+	    if {$target eq "" || ![info object isa object $target]} { error "expected a TclOO object" }
+	    set ns [info object namespace $target]
+	    set label "object:$target"
+	}
+	default { error "expected namespace or object" }
+    }
+    set PRIV(contextkind) $kind
+    set PRIV(contexttarget) $target
+    set PRIV(namesp) $ns
+    set PRIV(contextlabel) $label
+    AttachId
+    if {$PRIV(promptready)} {
+	set w $PRIV(console)
+	# Replace just the current prompt, retaining pending input and transcript.
+	set pending [CmdGet $w]
+	set range [$w tag prevrange prompt limit]
+	if {[llength $range]} { $w delete [lindex $range 0] end-1c }
+	Prompt {} $pending
+    }
+    return [list $kind $target]
+}
+
+## ::tkcon::EmbeddedEval - execute and introspect in the selected host namespace.
+# A deleted/renamed object or deleted namespace causes an error and resets the
+# context to ::. Never let namespace eval silently recreate a vanished target.
+##
+proc ::tkcon::EmbeddedEval {args} {
+    variable PRIV
+    set ns $PRIV(namesp)
+    if {![namespace exists $ns] ||
+	($PRIV(contextkind) eq "object" &&
+	 (![info object isa object $PRIV(contexttarget)] ||
+	  [info object namespace $PRIV(contexttarget)] ne $ns))} {
+	set target $PRIV(contexttarget)
+	# Do not edit the input widget while EvalCmd is processing a command.
+	set PRIV(contextkind) namespace
+	set PRIV(contexttarget) ::
+	set PRIV(namesp) ::
+	set PRIV(contextlabel) app
+	AttachId
+	error "evaluation context \"$target\" no longer exists; returned to application context"
+    }
+    return [uplevel #0 [list namespace eval $ns [concat {*}$args]]]
+}
+
+## ::tkcon::EmbeddedAction - ask the host to close, show or hide the console.
+# The optional host callback receives the frame path as its last argument.
+##
+proc ::tkcon::EmbeddedAction {action} {
+    variable PRIV
+    if {$action ni {close show hide}} { error "expected close, show or hide" }
+    if {![info exists PRIV(console)] || ![winfo exists $PRIV(console)]} { return }
+    set w $PRIV(root)
+    if {[llength $PRIV(${action}command)]} {
+	return [uplevel #0 [linsert $PRIV(${action}command) end $w]]
+    }
+    switch -- $action {
+	close { destroy $w }
+	show { event generate $w <<TkConShow>> }
+	hide { event generate $w <<TkConHide>> }
+    }
+}
+
+## ::tkcon::EmbeddedDestroyed - release console resources after frame destruction.
+# ARGS: root - owned frame; w - widget from the Destroy event.
+##
+proc ::tkcon::EmbeddedDestroyed {root w} {
+    variable PRIV
+    if {$w ne $root} { return }
+    if {[info exists PRIV(gcafter)]} {
+	after cancel $PRIV(gcafter)
+	unset PRIV(gcafter)
+    }
+    if {[llength [info commands ::tkcon::HostPuts]]} {
+	# Do not overwrite an output handler installed by the host after us.
+	if {[interp alias {} ::puts] eq "::tkcon::EmbeddedPuts"} {
+	    rename ::puts {}
+	    rename ::tkcon::HostPuts ::puts
+	}
+    }
+    foreach name {tkconfixed tkconfixedbold tkconfixedlarge tkconfixedsmall} {
+	catch {font delete [FontName $name]}
+    }
+    unset -nocomplain PRIV(console) PRIV(contextkind)
+    set PRIV(tabs) {}
+    array unset ::tkcon::ATTACH
+}
+
+## ::tkcon::EmbeddedPuts - capture standard output and preserve other puts calls.
+# HostPuts retains the original command, including an application-defined wrapper.
+##
+proc ::tkcon::EmbeddedPuts {args} {
+    variable PRIV
+    set words $args
+    set newline 1
+    if {[llength $words] > 1 && [lindex $words 0] eq "-nonewline"} {
+	set newline 0
+	set words [lrange $words 1 end]
+    }
+    set channel stdout
+    if {[llength $words] == 2} {
+	set channel [lindex $words 0]
+	set words [lrange $words 1 end]
+    }
+    if {[llength $words] != 1 || $channel ni {stdout stderr} ||
+	![info exists PRIV(console)] || ![winfo exists $PRIV(console)]} {
+	return [uplevel 1 [linsert $args 0 ::tkcon::HostPuts]]
+    }
+    set text [lindex $words 0]
+    if {$newline} { append text \n }
+    $PRIV(console) insert output $text $channel
+    ConstrainBuffer $PRIV(console) $::tkcon::OPT(buffer)
+    $PRIV(console) see output
+    return
+}
+
+## ::tkcon::FontName - resolve console fonts without sharing host font names.
+##
+proc ::tkcon::FontName {name} {
+    if {$::tkcon::OPT(embedded)} { return ::tkcon::font:$::tkcon::PRIV(root):$name }
+    return $name
+}
+
+## ::tkcon::MenuButton - add an editor or standalone menu cascade.
+##
+proc ::tkcon::MenuButton {w m l} {
+    $w add cascade -label $m -underline 0 -menu $w.$l
+    return $w.$l
+}
+
+## ::tkcon::EmbeddedMenus - local menu and popup without standalone application actions.
+##
+proc ::tkcon::EmbeddedMenus {} {
+    variable PRIV
+    variable OPT
+    set m $PRIV(menubar)
+    set PRIV(popup) $m
+    set PRIV(context) [menu $m.context -tearoff 0]
+    $m configure -tearoff 0
+    foreach {label command} [list Copy [list ::tkcon::Copy $PRIV(console)] \
+	Cut [list ::tkcon::Cut $PRIV(console)] \
+	Paste [list ::tkcon::Paste $PRIV(console)] \
+	Find [list ::tkcon::FindBox $PRIV(console)] \
+	Clear {::tkcon::clear; ::tkcon::Prompt} \
+	"Application context" {::tkcon::Context namespace ::} \
+	Close {::tkcon::EmbeddedAction close}] {
+	$m add command -label $label -command $command
+    }
+    if {$OPT(showmenu)} {
+	ttk::menubutton $PRIV(root).menu -text Console -menu $m
+	grid $PRIV(root).menu -row 0 -column 0 -columnspan 3 -sticky w
+    }
 }
 
 ## ::tkcon::Init - inits tkcon
@@ -103,7 +432,7 @@ proc ::tkcon::Init {args} {
     variable PRIV
     global errorInfo
 
-    set ::tcl_interactive 1
+    if {!$OPT(embedded)} { set ::tcl_interactive 1 }
     set argc [llength $args]
 
     ##
@@ -213,6 +542,11 @@ proc ::tkcon::Init {args} {
 	if {![info exists PRIV($key)]} { set PRIV($key) [subst $default] }
     }
     set PRIV(version) $VERSION
+
+    if {$OPT(embedded)} {
+	EmbeddedInit
+	return
+    }
 
     if {[info exists PRIV(name)]} {
 	set title $PRIV(name)
@@ -620,8 +954,10 @@ proc ::tkcon::InitUI {title} {
     variable COLOR
 
     set root $PRIV(root)
-    if {$root eq "."} { set w {} } else { set w [toplevel $root] }
-    if {!$PRIV(WWW)} {
+    if {$OPT(embedded)} {
+	set w [ttk::frame $root]
+    } elseif {$root eq "."} { set w {} } else { set w [toplevel $root] }
+    if {!$PRIV(WWW) && !$OPT(embedded)} {
 	wm withdraw $root
 	wm protocol $root WM_DELETE_WINDOW $PRIV(protocol)
     }
@@ -633,15 +969,15 @@ proc ::tkcon::InitUI {title} {
     }
     set size [font actual TkFixedFont -size]
     set PRIV(fontsize) $size
-    catch {font create tkconfixed      -family $family -size $size}
-    catch {font create tkconfixedbold  -family $family -size $size -weight bold}
-    catch {font create tkconfixedlarge -family $family -size [expr {$size + 4}] -weight bold}
-    catch {font create tkconfixedsmall -family $family -size [expr {$size - 2}] -weight bold}
+    catch {font create [::tkcon::FontName tkconfixed]      -family $family -size $size}
+    catch {font create [::tkcon::FontName tkconfixedbold]  -family $family -size $size -weight bold}
+    catch {font create [::tkcon::FontName tkconfixedlarge] -family $family -size [expr {$size + 4}] -weight bold}
+    catch {font create [::tkcon::FontName tkconfixedsmall] -family $family -size [expr {$size - 2}] -weight bold}
 
     set PRIV(statusbar) [set sbar [ttk::frame $w.fstatus]]
     set PRIV(tabframe)  [ttk::frame $sbar.tabs -relief sunken -borderwidth 1]
     set PRIV(X) [button $sbar.deltab -text "X" -command ::tkcon::DeleteTab \
-		     -activeforeground red -fg red -font tkconfixedbold \
+		     -activeforeground red -fg red -font [::tkcon::FontName tkconfixedbold] \
 		     -highlightthickness 0 -padx 2 -pady 0 -borderwidth 1 \
 		     -state disabled -relief flat -takefocus 0]
     catch {$PRIV(X) configure -overrelief raised}
@@ -666,14 +1002,16 @@ proc ::tkcon::InitUI {title} {
     set PRIV(curtab) $con
 
     # Only apply this for the first console
-    $con configure -setgrid 1 -width $OPT(cols) -height $OPT(rows)
-    bind $PRIV(root) <Configure> {
-	if {"%W" eq $::tkcon::PRIV(root)} {
-	    scan [wm geometry [winfo toplevel %W]] "%%dx%%d" \
-		::tkcon::OPT(cols) ::tkcon::OPT(rows)
-	    if {[info exists ::tkcon::EXP(spawn_id)]} {
-		catch {stty rows $::tkcon::OPT(rows) columns \
-			   $::tkcon::OPT(cols) < $::tkcon::EXP(slave,name)}
+    $con configure -setgrid [expr {!$OPT(embedded)}] -width $OPT(cols) -height $OPT(rows)
+    if {!$OPT(embedded)} {
+	bind $PRIV(root) <Configure> {
+	    if {"%W" eq $::tkcon::PRIV(root)} {
+		scan [wm geometry [winfo toplevel %W]] "%%dx%%d" \
+		    ::tkcon::OPT(cols) ::tkcon::OPT(rows)
+		if {[info exists ::tkcon::EXP(spawn_id)]} {
+		    catch {stty rows $::tkcon::OPT(rows) columns \
+			$::tkcon::OPT(cols) < $::tkcon::EXP(slave,name)}
+		}
 	    }
 	}
     }
@@ -694,10 +1032,14 @@ proc ::tkcon::InitUI {title} {
 	set PRIV(menubar) [ttk::frame $w.mbar -relief raised -borderwidth 1]
     }
 
-    InitMenus $PRIV(menubar) $title
+    if {$OPT(embedded)} {
+	EmbeddedMenus
+    } else {
+	InitMenus $PRIV(menubar) $title
+    }
     Bindings
 
-    if {$OPT(showmenu)} {
+    if {$OPT(showmenu) && !$OPT(embedded)} {
 	$root configure -menu $PRIV(menubar)
     }
 
@@ -713,7 +1055,7 @@ proc ::tkcon::InitUI {title} {
     }
 
     # If we can locate the XDG icon file then make use of it.
-    if {[package vsatisfies [package provide Tk] 8.6]} {
+    if {!$OPT(embedded) && [package vsatisfies [package provide Tk] 8.6]} {
         if {[tk windowingsystem] eq "x11"} {
             if {[set icon [locate_xdg_icon tkcon-icon.png]] ne ""} {
                 image create photo tkcon_icon -file $icon
@@ -722,16 +1064,16 @@ proc ::tkcon::InitUI {title} {
         }
     }
 
-    if {!$PRIV(WWW)} {
+    if {!$PRIV(WWW) && !$OPT(embedded)} {
 	wm title $root "tkcon $PRIV(version) $title"
 	if {$PRIV(showOnStartup)} {
 	    # this may throw an error if toplevel is embedded
 	    catch {wm deiconify $root}
 	}
     }
-    if {$PRIV(showOnStartup)} { focus -force $PRIV(console) }
+    if {$PRIV(showOnStartup) && !$OPT(embedded)} { focus -force $PRIV(console) }
     if {$OPT(gc-delay)} {
-	after $OPT(gc-delay) ::tkcon::GarbageCollect
+	set PRIV(gcafter) [after $OPT(gc-delay) ::tkcon::GarbageCollect]
     }
 }
 
@@ -786,10 +1128,10 @@ proc ::tkcon::InitTab {w} {
 	## otherwise make sure the font is monospace
 	set font [$con cget -font]
 	if {![font metrics $font -fixed]} {
-	    $con configure -font tkconfixed
+	    $con configure -font [::tkcon::FontName tkconfixed]
 	}
     } else {
-	$con configure -font tkconfixed
+	$con configure -font [::tkcon::FontName tkconfixed]
     }
     set OPT(font) [$con cget -font]
     bindtags $con [list $con TkConsole TkConsolePost $PRIV(root) all]
@@ -797,10 +1139,10 @@ proc ::tkcon::InitTab {w} {
     # scrollbar
     if {!$PRIV(WWW)} {
 	if {$::tcl_platform(os) eq "Windows CE"} {
-	    font configure tkconfixed -family Tahoma -size 8
-	    $con configure -font tkconfixed -borderwidth 0 -padx 0 -pady 0
-	    set cw [font measure tkconfixed "0"]
-	    set ch [font metrics tkconfixed -linespace]
+	    font configure [::tkcon::FontName tkconfixed] -family Tahoma -size 8
+	    $con configure -font [::tkcon::FontName tkconfixed] -borderwidth 0 -padx 0 -pady 0
+	    set cw [font measure [::tkcon::FontName tkconfixed] "0"]
+	    set ch [font metrics [::tkcon::FontName tkconfixed] -linespace]
 	    set sw [winfo screenwidth $con]
 	    set sh [winfo screenheight $con]
 	    # We need the magic hard offsets until I find a way to
@@ -888,6 +1230,9 @@ proc ::tkcon::NewTab {{con {}}} {
     variable PRIV
     variable ATTACH
 
+    if {$::tkcon::OPT(embedded)} {
+	error "embedded TkCon supports one console only"
+    }
     set con   [InitTab $PRIV(base)]
     set slave [GetSlave]
     InitSlave $slave
@@ -906,6 +1251,7 @@ proc ::tkcon::NewTab {{con {}}} {
 proc ::tkcon::DeleteTab {{con {}} {slave {}} {code 0}} {
     variable PRIV
 
+    if {$::tkcon::OPT(embedded)} { return [EmbeddedAction close] }
     set numtabs [llength $PRIV(tabs)]
     if {$numtabs <= 2} {
 	$PRIV(X) configure -state disabled
@@ -960,7 +1306,7 @@ proc ::tkcon::GarbageCollect {} {
 	}
     }
     if {$OPT(gc-delay)} {
-	after $OPT(gc-delay) ::tkcon::GarbageCollect
+	set PRIV(gcafter) [after $OPT(gc-delay) ::tkcon::GarbageCollect]
     }
 }
 
@@ -977,7 +1323,10 @@ proc ::tkcon::Eval {w} {
     $w mark set insert end-1c
     $w insert end \n
     if {[llength $cmds]} {
-	foreach c $cmds {EvalCmd $w $c}
+	foreach c $cmds {
+	    EvalCmd $w $c
+	    if {![winfo exists $w]} { return }
+	}
 	$w insert insert $last {}
     } elseif {$complete} {
 	EvalCmd $w $last
@@ -1406,7 +1755,9 @@ proc ::tkcon::Prompt {{pre {}} {post {}} {prompt {}}} {
 	    $w insert end "<$PRIV(namesp)> " prompt
 	}
     }
-    if {$prompt ne ""} {
+    if {$OPT(embedded)} {
+	$w insert end "$PRIV(contextlabel)> " prompt
+    } elseif {$prompt ne ""} {
 	$w insert end $prompt prompt
     } else {
 	$w insert end [EvalSlave subst $OPT(prompt1)] prompt
@@ -1442,8 +1793,8 @@ proc ::tkcon::About {} {
 	global tk_patchLevel tcl_patchLevel
 	toplevel $w
 	wm withdraw $w
-	wm transient $w $PRIV(root)
-	wm group $w $PRIV(root)
+	wm transient $w [winfo toplevel $PRIV(root)]
+	wm group $w [winfo toplevel $PRIV(root)]
 	catch {wm attributes $w -type dialog}
 	wm title $w "About tkcon v$PRIV(version)"
 	wm resizable $w 0 0
@@ -1458,7 +1809,7 @@ proc ::tkcon::About {} {
 	grid $w.text -sticky news
 	grid $w.b -sticky se -padx 6 -pady 4
 	$w.text tag config center -justify center
-	$w.text tag config title  -justify center -font tkconfixedlarge
+	$w.text tag config title  -justify center -font [::tkcon::FontName tkconfixedlarge]
 	# strip down the RCS info displayed in the about box
 	regexp {,v ([0-9\./: ]*)} $PRIV(RCS) -> RCS
 	$w.text insert 1.0 "About tkcon v$PRIV(version)" title \
@@ -1489,10 +1840,6 @@ proc ::tkcon::InitMenus {w title} {
     set PRIV(context) $w.context
     set PRIV(popup) $w.pop
 
-    proc MenuButton {w m l} {
-	$w add cascade -label $m -underline 0 -menu $w.$l
-	return $w.$l
-    }
     proc MenuConfigure {m l args} {
 	variable PRIV
 	eval [list $PRIV(menubar).[string tolower $m] entryconfigure $l] $args
@@ -1792,8 +2139,8 @@ proc ::tkcon::InterpPkgs {app type} {
 	toplevel $t
 	wm withdraw $t
 	wm title $t "$app Packages"
-	wm transient $t $PRIV(root)
-	wm group $t $PRIV(root)
+	wm transient $t [winfo toplevel $PRIV(root)]
+	wm group $t [winfo toplevel $PRIV(root)]
 	catch {wm attributes $t -type dialog}
 	set parent [winfo parent $t]
 	set x [expr {[winfo x $parent] + 100}]
@@ -1803,9 +2150,9 @@ proc ::tkcon::InterpPkgs {app type} {
 
 	ttk::label $t.ll -text "Loadable:" -anchor w
 	ttk::label $t.lr -text "Loaded:" -anchor w
-	listbox $t.loadable -font tkconfixed -background white -borderwidth 1 \
+	listbox $t.loadable -font [::tkcon::FontName tkconfixed] -background white -borderwidth 1 \
 	    -yscrollcommand [list $t.llsy set] -selectmode extended
-	listbox $t.loaded -font tkconfixed -background white -borderwidth 1 \
+	listbox $t.loaded -font [::tkcon::FontName tkconfixed] -background white -borderwidth 1 \
 	    -yscrollcommand [list $t.lrsy set]
 	ttk::scrollbar $t.llsy -command [list $t.loadable yview]
 	ttk::scrollbar $t.lrsy -command [list $t.loaded yview]
@@ -2024,8 +2371,8 @@ proc ::tkcon::NamespacesList {names} {
     catch {destroy $f}
     toplevel $f
     catch {wm attributes $f -type dialog}
-    wm transient $f $PRIV(root)
-    wm group $f $PRIV(root)
+    wm transient $f [winfo toplevel $PRIV(root)]
+    wm group $f [winfo toplevel $PRIV(root)]
     set parent [winfo parent $f]
     set x [expr {[winfo x $parent] + 100}]
     set y [expr {[winfo y $parent] + 100}]
@@ -2100,8 +2447,8 @@ proc ::tkcon::FindBox {w {str {}}} {
 	toplevel $base
 	wm withdraw $base
 	catch {wm attributes $base -type dialog}
-	wm transient $base $PRIV(root)
-	wm group $base $PRIV(root)
+	wm transient $base [winfo toplevel $PRIV(root)]
+	wm group $base [winfo toplevel $PRIV(root)]
 	wm title $base "tkcon Find"
 	wm resizable $base 1 0
 	set parent [winfo parent $base]
@@ -2200,7 +2547,8 @@ proc ::tkcon::fontchooserSelect {} {
     set root $PRIV(root)
 
     set font [tkcon font]
-    set title [tkcon master wm title $root]
+    set root [winfo toplevel $root]
+    set title [wm title $root]
     tk fontchooser configure -parent $root -title [format "Select %s Console Font" $title] \
 	-font $font -command [list ::tkcon::fontchooserHandler]
     tk fontchooser show
@@ -2215,10 +2563,10 @@ proc ::tkcon::fontchooserHandler {font args} {
     set list [font actual $font -displayof $PRIV(root)]
     array set attrs $list
 
-    font configure tkconfixed {*}$list
-    font configure tkconfixedbold {*}$list -weight bold
-    font configure tkconfixedlarge {*}$list -weight bold -size [expr {$attrs(-size)+4}]
-    font configure tkconfixedsmall {*}$list -weight bold -size [expr {$attrs(-size)-4}]
+    font configure [::tkcon::FontName tkconfixed] {*}$list
+    font configure [::tkcon::FontName tkconfixedbold] {*}$list -weight bold
+    font configure [::tkcon::FontName tkconfixedlarge] {*}$list -weight bold -size [expr {$attrs(-size)+4}]
+    font configure [::tkcon::FontName tkconfixedsmall] {*}$list -weight bold -size [expr {$attrs(-size)-4}]
     tkcon font {*}$list
 }
 
@@ -2239,6 +2587,14 @@ proc ::tkcon::Attach {{name <NONE>} {type slave} {ns {}}} {
     if {[llength [info level 0]] == 1} {
 	# no args were specified, return the attach info instead
 	return [AttachId]
+    }
+    if {$OPT(embedded)} {
+	if {$type eq "namespace"} { return [Context namespace $name] }
+	if {$name ni {{} Main} || $type ne "slave"} {
+	    error "embedded TkCon uses the application interpreter"
+	}
+	if {$ns eq ""} { set ns :: }
+	return [Context namespace $ns]
     }
     set path [concat $PRIV(name) $OPT(exec)]
 
@@ -2377,6 +2733,8 @@ proc ::tkcon::AttachNamespace { name } {
     variable PRIV
     variable OPT
 
+    if {$OPT(embedded)} { return [Context namespace $name] }
+
     # We could enable 'socket' bound Tcl interps, but we'd have to create
     # a return listening socket
     if {($OPT(nontcl) && $PRIV(apptype) eq "interp")
@@ -2434,8 +2792,8 @@ proc ::tkcon::NewSocket {} {
 	if {$PRIV(AQUA)} { # corner resize control space
 	    grid columnconfigure $t [lindex [grid size $t] 0] -minsize 16
 	}
-	wm transient $t $PRIV(root)
-	wm group $t $PRIV(root)
+	wm transient $t [winfo toplevel $PRIV(root)]
+	wm group $t [winfo toplevel $PRIV(root)]
 	set parent [winfo parent $t]
 	set x [expr {[winfo x $parent] + 100}]
 	set y [expr {[winfo y $parent] + 100}]
@@ -2792,7 +3150,7 @@ proc ::tkcon::MainInit {} {
 	    grid $t.ok   -	 -sticky ew
 	    grid columnconfig $t 1 -weight 1
 	    grid rowconfigure $t 1 -weight 1
-	    wm transient $t $PRIV(root)
+	    wm transient $t [winfo toplevel $PRIV(root)]
 	    wm geometry $t +[expr {([winfo screenwidth $t]-[winfo \
 		    reqwidth $t]) / 2}]+[expr {([winfo \
 		    screenheight $t]-[winfo reqheight $t]) / 2}]
@@ -2885,8 +3243,8 @@ proc ::tkcon::MainInit {} {
 	} else {
 	    toplevel $w
 	    catch {wm attributes $w -type dialog}
-	    wm transient $w $PRIV(root)
-	    wm group $w $PRIV(root)
+	    wm transient $w [winfo toplevel $PRIV(root)]
+	    wm group $w [winfo toplevel $PRIV(root)]
 	    set parent [winfo parent $w]
 	    set x [expr {[winfo x $parent] + 100}]
 	    set y [expr {[winfo y $parent] + 100}]
@@ -3518,11 +3876,23 @@ proc ::tkcon::Expect {cmd} {
 ## other connected interpreters
 # ARGS:	totally variable, see internal comments
 ##
+namespace eval [expr {$::tkcon::OPT(embedded) ? "::tkcon" : "::"}] {
+
 proc tkcon {cmd args} {
     variable ::tkcon::PRIV
     variable ::tkcon::OPT
     global errorInfo
 
+    if {$OPT(embedded)} {
+	switch -glob -- $cmd {
+	    hid* - with* - ico* { return [::tkcon::EmbeddedAction hide] }
+	    sh* - dei* { return [::tkcon::EmbeddedAction show] }
+	    ti* {
+		if {[llength $args]} { set PRIV(title) [join $args] }
+		return $PRIV(title)
+	    }
+	}
+    }
     switch -glob -- $cmd {
 	buf* {
 	    ## 'buffer' Sets/Query the buffer size
@@ -3652,7 +4022,7 @@ proc tkcon {cmd args} {
 		grid $t.ok   -		-sticky ew
 		grid columnconfig $t 0 -weight 1
 		grid rowconfig    $t 1 -weight 1
-		wm transient $t $PRIV(root)
+		wm transient $t [winfo toplevel $PRIV(root)]
 		wm geometry $t +[expr {([winfo screenwidth $t]-[winfo \
 			reqwidth $t]) / 2}]+[expr {([winfo \
 			screenheight $t]-[winfo reqheight $t]) / 2}]
@@ -4093,8 +4463,8 @@ proc edit {args} {
 	::tkcon::Find $w.text $opts(-find) -case 1
     }
 }
-interp alias {} ::more {} ::edit
-interp alias {} ::less {} ::edit
+interp alias {} [namespace current]::more {} [namespace current]::edit
+interp alias {} [namespace current]::less {} [namespace current]::edit
 
 ## echo
 ## Relaxes the one string restriction of 'puts'
@@ -4926,7 +5296,7 @@ proc tkcon_dir {args} {
     }
     return [string trimright $res]
 }
-interp alias {} ::ls {} ::tkcon_dir -full
+interp alias {} [namespace current]::ls {} [namespace current]::tkcon_dir -full
 
 ## tkcon_lremove - remove items from a list
 # OPTS:
@@ -5183,6 +5553,8 @@ proc tcl_unknown args {
 
 } ; # end exclusionary code for WWW
 
+} ; # end helper command namespace
+
 #---------------------------------------------------------------------------
 #
 # Procedures for manipulating the font sizes.
@@ -5200,20 +5572,21 @@ proc tcl_unknown args {
 #
 ############################################################################
 proc ::tkcon::ResizeSet {incr} {
-    set size [font configure tkconfixed -size]
+    set size [font configure [::tkcon::FontName tkconfixed] -size]
     set new [expr {$size + $incr}]
     if {$new < 6 || $new > 64} {
 	return
     }
 
-    foreach name [list tkconfixed tkconfixedbold tkconfixedlarge tkconfixedsmall] {
+    foreach name {tkconfixed tkconfixedbold tkconfixedlarge tkconfixedsmall} {
+	set name [FontName $name]
 	set size [font configure $name -size]
 	font configure $name -size [incr size $incr]
     }
 
-    tkcon font {*}[font actual tkconfixed]
-    $::tkcon::PRIV(console) configure -font tkconfixed
-#   $::tkcon::PRIV(menubar) configure -font tkconfixed
+    tkcon font {*}[font actual [::tkcon::FontName tkconfixed]]
+    $::tkcon::PRIV(console) configure -font [::tkcon::FontName tkconfixed]
+#   $::tkcon::PRIV(menubar) configure -font [::tkcon::FontName tkconfixed]
 }
 
 ############################################################################
@@ -5224,7 +5597,7 @@ proc ::tkcon::ResizeSet {incr} {
 #
 ############################################################################
 proc ::tkcon::ResizeUp {} {
-    set size [font configure tkconfixed -size]
+    set size [font configure [::tkcon::FontName tkconfixed] -size]
     if {$size < 14} {
 	set incr 1
     } elseif {$size < 24} {
@@ -5243,7 +5616,7 @@ proc ::tkcon::ResizeUp {} {
 #
 ############################################################################
 proc ::tkcon::ResizeDn {} {
-    set size [font configure tkconfixed -size]
+    set size [font configure [::tkcon::FontName tkconfixed] -size]
     if {$size <= 14} {
 	set incr -1
     } elseif {$size <= 24} {
@@ -5263,7 +5636,7 @@ proc ::tkcon::ResizeDn {} {
 ############################################################################
 proc ::tkcon::ResizeReset {} {
     variable PRIV
-    set incr [expr {$PRIV(fontsize) - [font configure tkconfixed -size]}]
+    set incr [expr {$PRIV(fontsize) - [font configure [::tkcon::FontName tkconfixed] -size]}]
     ResizeSet $incr
 }
 
@@ -5379,6 +5752,15 @@ proc ::tkcon::Bindings {} {
     }
     bind $PRIV(root) <<TkCon_Popup>> {
 	::tkcon::PopupMenu %X %Y
+    }
+
+    if {$::tkcon::OPT(embedded)} {
+	bind $PRIV(root) <<TkCon_Exit>> {::tkcon::EmbeddedAction close; break}
+	bind $PRIV(root) <<TkCon_CloseWin>> {::tkcon::EmbeddedAction close; break}
+	foreach ev {<<TkCon_New>> <<TkCon_NewTab>> <<TkCon_Slave>>
+	    <<TkCon_Master>> <<TkCon_Main>>} {
+	    bind $PRIV(root) $ev {break}
+	}
     }
 
     ## Menu items need null TkConsolePost bindings to avoid the TagProc
@@ -5555,7 +5937,7 @@ proc ::tkcon::Bindings {} {
     bind TkConsole <<TkCon_Clear>> {
 	## Clear console buffer, without losing current command line input
 	set ::tkcon::PRIV(tmp) [::tkcon::CmdGet %W]
-	clear
+	[expr {$::tkcon::OPT(embedded) ? "::tkcon::clear" : "::clear"}]
 	::tkcon::Prompt {} $::tkcon::PRIV(tmp)
     }
     bind TkConsole <<TkCon_Previous>> {
@@ -5694,6 +6076,10 @@ proc ::tkcon::PopupMenu {X Y} {
     variable PRIV
     variable OPT
 
+    if {$OPT(embedded)} {
+	tk_popup $PRIV(popup) $X $Y
+	return
+    }
     set w $PRIV(console)
     if {[string compare $w [winfo containing $X $Y]]} {
 	tk_popup $PRIV(popup) $X $Y
@@ -5862,7 +6248,7 @@ proc ::tkcon::MatchQuote {w {lim 1.0}} {
 ##
 proc ::tkcon::Blink {w args} {
     eval [list $w tag add blink] $args
-    after $::tkcon::OPT(blinktime) [list $w] tag remove blink $args
+    after $::tkcon::OPT(blinktime) [list catch [concat [list $w tag remove blink] $args]]
     return
 }
 
@@ -5968,7 +6354,8 @@ proc ::tkcon::ExpandPathname str {
     regsub -all {([][])} $dir {\\\1} safedir
     set m ""
     set match ""
-    if {[catch {lsort [EvalAttached [list glob $safedir*]]} m]} {
+    # Tcl 9 may return an empty list for a glob with no matches.
+    if {[catch {lsort [EvalAttached [list glob $safedir*]]} m] || ![llength $m]} {
 	set match {}
     } else {
 	if {[llength $m] > 1} {
@@ -6732,7 +7119,7 @@ proc ::tkcon::AtSource {} {
 	set ::argv0 $PRIV(SCRIPT)
     }
 
-    if {(![info exists PRIV(root)] || ![winfo exists $PRIV(root)]) \
+    if {!$::tkcon::OPT(embedded) && (![info exists PRIV(root)] || ![winfo exists $PRIV(root)]) \
 	    && ([info exists ::argv0] && $PRIV(SCRIPT) eq $::argv0)} {
 	global argv
 	if {[info exists argv]} {

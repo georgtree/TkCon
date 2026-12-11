@@ -1,0 +1,65 @@
+# Each .test file runs in a separate process via all.tcl: the loading modes
+# deliberately cannot be mixed within one interpreter.
+package require tcltest 2
+namespace import ::tcltest::*
+package require Tk
+wm withdraw .
+source [file join [file dirname [info script]] .. tkcon.tcl]
+set ::tkcon::OPT(usehistory) 0
+set ::tkcon::PRIV(showOnStartup) 0
+::tkcon::Init -root .standalone -rcfile [file join [temporaryDirectory] nonexistent-tkconrc]
+# Allow tcltest's reports to reach the runner while retaining console evaluation.
+rename ::puts {}
+rename ::tkcon_tcl_puts ::puts
+
+test standalone-1.1 {default mode creates a toplevel with a menubar and grid sizing} -body {
+    list $::tkcon::OPT(embedded) [winfo class .standalone] \
+	[.standalone cget -menu] [$::tkcon::PRIV(console) cget -setgrid]
+} -result {0 Toplevel .standalone.mbar 1}
+
+test standalone-1.2 {default evaluation still uses a slave interpreter} -body {
+    ::tkcon::EvalCmd $::tkcon::PRIV(console) {set standaloneValue 42}
+    list $::tkcon::OPT(exec) [info exists ::standaloneValue] \
+	[interp eval $::tkcon::OPT(exec) {set standaloneValue}]
+} -result {slave 0 42}
+
+test standalone-1.3 {namespace attachment and completion retain existing behaviour} -setup {
+    interp eval $::tkcon::OPT(exec) {
+	namespace eval ::sample {proc regressionCommand {} {return ok}}
+    }
+} -body {
+    ::tkcon::AttachNamespace ::sample
+    set code [catch {::tkcon::ExpandProcname regressionC} result]
+    list [::tkcon::EvalAttached regressionCommand] $code $result
+} -cleanup {
+    ::tkcon::AttachNamespace ::
+} -result {ok 3 regressionCommand}
+
+test standalone-1.4 {legacy API and global helper commands remain available} -body {
+    list [tkcon version] [namespace origin clear] [namespace origin edit] \
+	[namespace origin unknown] [info commands ::tkcon::FinalExit]
+} -result [list $::tkcon::VERSION ::clear ::edit ::unknown ::tkcon::FinalExit]
+
+test standalone-1.5 {show hide title API still controls the console toplevel} -body {
+    tkcon title Regression
+    tkcon show
+    set shown [wm state .standalone]
+    tkcon hide
+    list [tkcon title] $shown [wm state .standalone]
+} -result {Regression normal withdrawn}
+
+test standalone-1.6 {new tab still creates an independent evaluator} -body {
+    set before [llength $::tkcon::PRIV(tabs)]
+    ::tkcon::NewTab
+    set second $::tkcon::PRIV(console)
+    ::tkcon::EvalCmd $second {set tabOnly 17}
+    list $before [llength $::tkcon::PRIV(tabs)] [::tkcon::EvalAttached {set tabOnly}] \
+	[interp eval $::tkcon::OPT(exec) {info exists tabOnly}]
+} -result {1 2 17 0}
+
+test standalone-1.7 {embedded constructor requires explicit embedded loading} -body {
+    list [catch {::tkcon::Embed .embedded} msg] $msg [winfo exists .embedded]
+} -result {1 {set ::tkcon::OPT(embedded) to 1 before loading tkcon} 0}
+
+cleanupTests
+destroy .
