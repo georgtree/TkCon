@@ -1020,7 +1020,11 @@ proc ::tkcon::InitUI {title} {
 
     ## Menus
     ## catch against use in plugin
-    if {$OPT(embedded) || [catch {menu $w.mbar} PRIV(menubar)]} {
+    if {$OPT(embedded)} {
+	set PRIV(menubar) [ttk::frame $w.mbar]
+	MenuHeadingStyle
+	bind $w.mbar <<ThemeChanged>> ::tkcon::MenuHeadingStyle
+    } elseif {[catch {menu $w.mbar} PRIV(menubar)]} {
 	set PRIV(menubar) [ttk::frame $w.mbar -relief raised -borderwidth 1]
     }
 
@@ -1810,6 +1814,22 @@ proc ::tkcon::About {} {
     wm deiconify $w
 }
 
+## Use the theme's label layout to omit the arrow and native button border.
+## The widgets keep their TMenubutton bindings and native menus.
+##
+proc ::tkcon::MenuHeadingStyle {} {
+    set style TkConMenu.TLabel
+    # Styles are per theme. Avoid triggering another theme change on every refresh.
+    if {[ttk::style configure $style -padding] ne ""} { return }
+    ttk::style configure $style -padding {6 3} -relief flat
+    foreach option {-foreground -background} {
+	set color [ttk::style lookup Treeview $option selected]
+	if {$color ne ""} {
+	    ttk::style map $style $option [list pressed $color active $color]
+	}
+    }
+}
+
 ## ::tkcon::InitMenus - inits the menubar and popup for the console
 # ARGS:	w	- console text widget
 ##
@@ -1838,7 +1858,7 @@ proc ::tkcon::InitMenus {w title} {
     foreach m [list File Console Edit Interp Prefs History Help] {
 	set l [string tolower $m]
 	if {$OPT(embedded)} {
-	    ttk::menubutton $w.btn$l -text $m -menu $w.$l
+	    ttk::menubutton $w.btn$l -text $m -menu $w.$l -style TkConMenu.TLabel
 	    pack $w.btn$l -side left
 	} else {
 	    MenuButton $w $m $l
