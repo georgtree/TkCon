@@ -589,5 +589,97 @@ test dialogs-1.3 {TkCon prompts retain the button index and leave Dialog binding
     consoleCleanup
 } -result {1 1 1}
 
+test themed-1.1 {bad menu mode rejected without creating a console} -body {
+    list [catch {consoleSetup -ttkmenu bogus} msg] $msg [winfo exists .console]
+} -cleanup consoleCleanup -result {1 {expected auto or a boolean for -ttkmenu} 0}
+
+testConstraint ttkmenu [expr {![catch {package require ttkmenu 0.2}]}]
+
+test themed-1.2 {auto uses a loaded presenter without taking host shortcuts} -constraints ttkmenu -setup {
+    set f10 [bind . <F10>]
+    set alt [bind . <Alt-KeyPress>]
+    set host [. cget -menu]
+    set ::hostKeys {}
+    bind . <F10> {lappend ::hostKeys F10}
+    bind . <Alt-KeyPress> {lappend ::hostKeys %K}
+    consoleSetup -showmenu 0
+    wm deiconify .
+    update
+} -body {
+    set bar .console.menustrip
+    set hidden [winfo manager $bar]
+    .console.mbar.pop.prefs invoke "Show Menubar"
+    update
+    focus -force .
+    update
+    event generate . <KeyPress-F10>
+    event generate . <Alt-KeyPress-f>
+    set keys [list $::hostKeys [::ttkmenu::posted]]
+    $bar post File
+    set result [list $hidden [winfo manager $bar] [::ttkmenu::posted] [$bar cget -keyboard] \
+	    [expr {$host eq [. cget -menu]}] $keys]
+    .console.mbar.prefs invoke "Show Menubar"
+    lappend result [::ttkmenu::posted] [winfo manager $bar] [grab current .]
+    destroy .console
+    lappend result [expr {[bind . <F10>] eq {lappend ::hostKeys F10} &&
+	    [bind . <Alt-KeyPress>] eq {lappend ::hostKeys %K}}]
+} -cleanup {
+    wm withdraw .
+    consoleCleanup
+    bind . <F10> $f10
+    bind . <Alt-KeyPress> $alt
+    unset -nocomplain ::hostKeys
+} -result {{} grid .console.mbar.file 0 1 {{F10 f} {}} {} {} {} 1}
+
+test themed-1.3 {history is populated when opened and executes in the current context} -constraints ttkmenu -setup {
+    oo::object create ::evaluator
+    set w [consoleSetup -ttkmenu 1 -object ::evaluator]
+    ::tkcon::EvalCmd $w {incr count}
+    wm deiconify .
+    update
+} -body {
+    .console.menustrip post History
+    set m [::ttkmenu::posted]
+    ::ttkmenu::unpost
+    $m invoke 0
+    list $m [::tkcon::EvalAttached {set count}]
+} -cleanup {
+    wm withdraw .
+    consoleCleanup
+} -result {.console.mbar.history 2}
+
+test themed-1.4 {inspection and general popups use the same backend and release grabs} -constraints ttkmenu -setup {
+    namespace eval ::evaluation {variable sampleV 345}
+    set w [consoleSetup -ttkmenu 1 -namespace ::evaluation]
+    wm deiconify .
+    $w delete limit end
+    $w insert end sampleV
+    update
+} -body {
+    lassign [$w bbox limit+2c] x y
+    ::tkcon::PopupMenu [expr {[winfo rootx $w]+$x}] [expr {[winfo rooty $w]+$y}]
+    set m [::ttkmenu::posted]
+    ::ttkmenu::unpost
+    $m invoke "View Variable"
+    update
+    .console.__edit1.menustrip post File
+    set editor [::ttkmenu::posted]
+    destroy .console.__edit1
+    ::tkcon::PopupMenu [winfo rootx .console] [winfo rooty .console]
+    set popup [::ttkmenu::posted]
+    destroy .console
+    update
+    list $m $editor $popup [::ttkmenu::posted] [grab current .]
+} -cleanup {
+    wm withdraw .
+    consoleCleanup
+} -result {.console.mbar.context .console.__edit1.mbar.file .console.mbar.pop {} {}}
+
+test themed-1.5 {explicit opt-out after themed embedding restores local buttons} -constraints ttkmenu -setup {
+    consoleSetup -ttkmenu 0
+} -body {
+    list [winfo exists .console.menustrip] [winfo manager .console.mbar] [.console.mbar.btnfile cget -menu]
+} -cleanup consoleCleanup -result {0 grid .console.mbar.file}
+
 cleanupTests
 destroy .
