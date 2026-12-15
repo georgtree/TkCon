@@ -71,5 +71,23 @@ test standalone-1.8 {native menus retain standalone controls and attachment targ
     set labels
 } -result {Quit {New Console} {New Tab} Interpreter Socket {Confirm Exit}}
 
+test standalone-1.9 {stdin dialog uses the active console and returns the input} -setup {
+    set con $::tkcon::PRIV(console)
+    set bg [$con cget -background]
+    $con configure -background #373737
+    set answer [after idle {
+	.standalone.gets.data insert end sample
+	.standalone.gets.ok invoke
+    }]
+    set timeout [after 3000 {set ::tkcon::PRIV(grab) 1}]
+} -body {
+    list [tkcon gets] [.standalone.gets.data cget -background]
+} -cleanup {
+    after cancel $answer
+    after cancel $timeout
+    destroy .standalone.gets
+    $con configure -background $bg
+} -result {sample #373737}
+
 cleanupTests
 destroy .

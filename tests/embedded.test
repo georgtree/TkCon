@@ -523,5 +523,71 @@ test menus-1.8 {File menu loads a script in the active namespace and saves outpu
     consoleCleanup
 } -result {79 79}
 
+test dialogs-1.1 {classic dialog widgets follow the console without affecting host widgets} -setup {
+    set w [consoleSetup]
+    listbox .hostList -background #234567
+    $w configure -background #373737 -foreground #dddddd -selectbackground #315b80
+} -body {
+    ::tkcon::InterpPkgs {} slave
+    ::tkcon::NamespacesList {:: ::example}
+    ::tkcon::About
+    ::tkcon::FindBox $w
+    ::tkcon::edit -type error -- sampleError
+    set result {}
+    foreach dlg {interppkgs namespaces about find __edit1} {
+	lappend result [expr {[.console.$dlg cget -background] eq [ttk::style lookup TFrame -background]}]
+    }
+    foreach child {interppkgs.loadable interppkgs.loaded namespaces.names about.text __edit1.text} {
+	lappend result [expr {[.console.$child cget -background] eq "#373737" &&
+		[.console.$child cget -foreground] eq "#dddddd" &&
+		[.console.$child cget -selectbackground] eq "#315b80"}]
+    }
+    lappend result [.hostList cget -background]
+} -cleanup {
+    destroy .hostList
+    consoleCleanup
+} -result {1 1 1 1 1 1 1 1 1 1 #234567}
+
+test dialogs-1.2 {theme switch updates open and withdrawn dialogs in place} -setup {
+    set oldTheme [ttk::style theme use]
+    set w [consoleSetup]
+    ::tkcon::InterpPkgs {} slave
+    ::tkcon::About
+    wm withdraw .console.about
+    set lb .console.interppkgs.loaded
+    $lb selection set 0
+    set item [$lb get 0]
+} -body {
+    ttk::style theme use [expr {$oldTheme eq "clam" ? "default" : "clam"}]
+    $w configure -background #ededed -foreground #323232 -selectbackground #3569a4
+    update idletasks
+    list [$lb cget -background] [$lb cget -foreground] [$lb cget -selectbackground] \
+	    [$lb curselection] [expr {[$lb get 0] eq $item}] \
+	    [.console.about.text cget -background] [wm state .console.about]
+} -cleanup {
+    consoleCleanup
+    ttk::style theme use $oldTheme
+    update idletasks
+} -result [list #ededed #323232 #3569a4 0 1 #ededed withdrawn]
+
+test dialogs-1.3 {TkCon prompts retain the button index and leave Dialog bindings alone} -setup {
+    consoleSetup
+    set original [bind Dialog <<ThemeChanged>>]
+    set check [after 100 {
+	set ::promptBg [.console.warning.msg cget -background]
+	.console.warning.button1 invoke
+    }]
+    set timeout [after 3000 {destroy .console.warning}]
+} -body {
+    set answer [::tkcon::PromptDialog .console.warning "Confirm" "Continue?" questhead 1 OK Cancel]
+    list $answer [expr {$::promptBg eq [ttk::style lookup TFrame -background]}] \
+	    [expr {[bind Dialog <<ThemeChanged>>] eq $original}]
+} -cleanup {
+    after cancel $check
+    after cancel $timeout
+    unset -nocomplain ::promptBg
+    consoleCleanup
+} -result {1 1 1}
+
 cleanupTests
 destroy .
