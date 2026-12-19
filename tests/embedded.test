@@ -681,5 +681,82 @@ test themed-1.5 {explicit opt-out after themed embedding restores local buttons}
     list [winfo exists .console.menustrip] [winfo manager .console.mbar] [.console.mbar.btnfile cget -menu]
 } -cleanup consoleCleanup -result {0 grid .console.mbar.file}
 
+# Stub the selection provider so tests never change the user's clipboard.
+proc pasteSetup {} {
+    namespace eval ::evaluation {
+        variable pasteGain 3
+        proc waveform {} {error {unexpected command evaluation}}
+    }
+    set w [consoleSetup -namespace ::evaluation]
+    rename ::tkcon::GetSelection ::tkcon::savedSelection
+    proc ::tkcon::GetSelection {w} {return $::pasteText}
+    return $w
+}
+proc pasteCleanup {} {
+    rename ::tkcon::GetSelection {}
+    rename ::tkcon::savedSelection ::tkcon::GetSelection
+    unset ::pasteText
+    consoleCleanup
+}
+proc taggedWords {w tag} {
+    set words {}
+    foreach {a b} [$w tag ranges $tag] {
+        if {[$w compare $a >= limit]} {
+            lappend words [$w get $a $b]
+        }
+    }
+    return $words
+}
+
+test paste-1.1 {virtual paste highlights nested commands and variables without executing input} -setup {
+    set w [pasteSetup]
+    set ::pasteText {set result [waveform $pasteGain]; puts $pasteGain}
+} -body {
+    event generate $w <<Paste>>
+    list [expr {[$w get limit end-1c] eq $::pasteText}] [taggedWords $w proc] [taggedWords $w var] \
+        [info exists ::evaluation::result]
+} -cleanup pasteCleanup -result {1 {set waveform puts} {pasteGain pasteGain} 0}
+
+test paste-1.2 {menu paste completes a word without moving the cursor past the suffix} -setup {
+    set w [pasteSetup]
+    $w insert insert {waform argument}
+    $w mark set insert limit+2c
+    set ::pasteText ve
+} -body {
+    .console.mbar.edit invoke Paste
+    list [taggedWords $w proc] [$w get limit insert] [$w get insert end-1c]
+} -cleanup pasteCleanup -result {waveform wave {form argument}}
+
+test paste-1.3 {disabled command highlighting leaves pasted input untagged} -setup {
+    set w [pasteSetup]
+    set previous $::tkcon::OPT(lightcmd)
+    set ::tkcon::OPT(lightcmd) 0
+    set ::pasteText {waveform $pasteGain}
+} -body {
+    ::tkcon::Paste $w
+    list [$w get limit end-1c] [taggedWords $w proc] [taggedWords $w var]
+} -cleanup {
+    set ::tkcon::OPT(lightcmd) $previous
+    pasteCleanup
+} -result {{waveform $pasteGain} {} {}}
+
+test paste-1.4 {multiline paste highlights the pending command after earlier lines run} -setup {
+    set w [pasteSetup]
+    set ::pasteText "set pasteGain 8\nwaveform \$pasteGain"
+} -body {
+    ::tkcon::Paste $w
+    list $::evaluation::pasteGain [$w get limit end-1c] [taggedWords $w proc] [taggedWords $w var]
+} -cleanup pasteCleanup -result {8 {waveform $pasteGain} waveform pasteGain}
+
+test paste-1.5 {retag a changed word and preserve earlier transcript tags} -setup {
+    set w [pasteSetup]
+    $w tag add proc 1.0 1.1
+    $w insert insert waveform proc
+    set ::pasteText {*}
+} -body {
+    ::tkcon::Paste $w
+    list [taggedWords $w proc] [expr {"proc" in [$w tag names 1.0]}] [$w get limit end-1c]
+} -cleanup pasteCleanup -result {{} 1 waveform*}
+
 cleanupTests
 destroy .

@@ -89,5 +89,27 @@ test standalone-1.9 {stdin dialog uses the active console and returns the input}
     $con configure -background $bg
 } -result {sample #373737}
 
+test standalone-1.10 {paste resolves commands and variables in the attached interpreter} -setup {
+    set w $::tkcon::PRIV(console)
+    ::tkcon::EvalAttached {
+        namespace eval ::pasteTest {
+            proc localCommand {} {}
+            variable localValue 5
+        }
+    }
+    ::tkcon::AttachNamespace ::pasteTest
+    rename ::tkcon::GetSelection ::tkcon::savedSelection
+    proc ::tkcon::GetSelection {w} {return {localCommand $localValue}}
+} -body {
+    ::tkcon::Paste $w
+    list [expr {"proc" in [$w tag names limit]}] [expr {"var" in [$w tag names end-2c]}]
+} -cleanup {
+    rename ::tkcon::GetSelection {}
+    rename ::tkcon::savedSelection ::tkcon::GetSelection
+    $w delete limit end-1c
+    ::tkcon::AttachNamespace ::
+    ::tkcon::EvalAttached {namespace delete ::pasteTest}
+} -result {1 1}
+
 cleanupTests
 destroy .
