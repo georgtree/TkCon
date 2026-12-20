@@ -758,5 +758,75 @@ test paste-1.5 {retag a changed word and preserve earlier transcript tags} -setu
     list [taggedWords $w proc] [expr {"proc" in [$w tag names 1.0]}] [$w get limit end-1c]
 } -cleanup pasteCleanup -result {{} 1 waveform*}
 
+test recall-1.1 {navigation preserves transcript tags and restores a highlighted draft} -setup {
+    namespace eval ::evaluation {variable gain 3}
+    set w [consoleSetup -namespace ::evaluation]
+    $w insert limit {expr {$gain + 1}}
+    ::tkcon::TagInput $w
+    ::tkcon::Eval $w
+    set saved [$w tag ranges proc]
+    set savedVar [$w tag ranges var]
+    $w insert limit {set draft $gain}
+} -body {
+    event generate $w <<TkCon_Previous>>
+    set result [list [taggedWords $w proc] [taggedWords $w var]]
+    event generate $w <<TkCon_Next>>
+    lappend result [$w get limit end-1c] [taggedWords $w proc] [taggedWords $w var]
+    event generate $w <<TkCon_PreviousImmediate>>
+    ::tkcon::Eval $w
+    foreach tag {proc var} original [list $saved $savedVar] {
+        set ranges [$w tag ranges $tag]
+        lappend result [expr {[lrange $ranges 0 1] eq $original}] [llength $ranges]
+    }
+    set result
+} -cleanup consoleCleanup -result {expr gain {set draft $gain} set gain 1 4 1 4}
+
+test recall-1.2 {history search and both menus preserve highlights without extra evaluation} -setup {
+    namespace eval ::evaluation {variable recallCounter 0}
+    set w [consoleSetup -namespace ::evaluation]
+    ::tkcon::EvalCmd $w {incr recallCounter}
+    $w insert limit incr
+} -body {
+    event generate $w <<TkCon_PreviousSearch>>
+    set result [list [taggedWords $w proc] [taggedWords $w var]]
+    event generate $w <<TkCon_NextSearch>>
+    lappend result [$w get limit end-1c] [taggedWords $w proc]
+    foreach m {.console.mbar.history .console.mbar.pop.history} {
+        uplevel #0 [$m cget -postcommand]
+        $m invoke 0
+    }
+    lappend result $::evaluation::recallCounter [$w get limit end-1c] \
+            [llength [$w tag ranges proc]] [llength [$w tag ranges var]]
+} -cleanup consoleCleanup -result {incr recallCounter incr incr 3 {} 4 4}
+
+test recall-1.3 {disabled command highlighting also applies to history} -setup {
+    set w [consoleSetup]
+    set saved $::tkcon::OPT(lightcmd)
+    set ::tkcon::OPT(lightcmd) 0
+    ::tkcon::EvalCmd $w {expr {1+2}}
+} -body {
+    ::tkcon::Event -1
+    list [$w get limit end-1c] [taggedWords $w proc]
+} -cleanup {
+    set ::tkcon::OPT(lightcmd) $saved
+    consoleCleanup
+} -result {{expr {1+2}} {}}
+
+test recall-1.4 {history substitutions highlight only the expanded command} -setup {
+    set w [consoleSetup]
+    set saved $::tkcon::OPT(subhistory)
+    set ::tkcon::OPT(subhistory) 1
+    ::tkcon::EvalCmd $w {expr {8+2}}
+} -body {
+    foreach text {!! !expr ^8^9} {
+        $w insert limit $text
+        ::tkcon::Eval $w
+    }
+    lmap {a b} [$w tag ranges proc] {$w get $a $b}
+} -cleanup {
+    set ::tkcon::OPT(subhistory) $saved
+    consoleCleanup
+} -result {expr expr expr}
+
 cleanupTests
 destroy .

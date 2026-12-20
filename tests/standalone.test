@@ -111,5 +111,24 @@ test standalone-1.10 {paste resolves commands and variables in the attached inte
     ::tkcon::EvalAttached {namespace delete ::pasteTest}
 } -result {1 1}
 
+test standalone-1.11 {history recall resolves command and variable names in the attached slave} -setup {
+    set w $::tkcon::PRIV(console)
+    ::tkcon::EvalAttached {
+        namespace eval ::recallTest {
+            proc localCommand {arg} {return $arg}
+            variable localValue 5
+        }
+    }
+    ::tkcon::AttachNamespace ::recallTest
+    ::tkcon::EvalCmd $w {localCommand $localValue}
+} -body {
+    ::tkcon::Event -1
+    list [$w get limit end-1c] [expr {"proc" in [$w tag names limit]}] [expr {"var" in [$w tag names end-2c]}]
+} -cleanup {
+    $w delete limit end-1c
+    ::tkcon::AttachNamespace ::
+    ::tkcon::EvalAttached {namespace delete ::recallTest}
+} -result {{localCommand $localValue} 1 1}
+
 cleanupTests
 destroy .

@@ -1,0 +1,50 @@
+# Standalone startup installs global commands, so use a separate test process.
+package require tcltest 2
+namespace import ::tcltest::*
+package require Tk
+wm withdraw .
+source [file join [file dirname [info script]] .. tkcon.tcl]
+testConstraint ttkmenu [expr {![catch {package require ttkmenu 0.2}]}]
+if {[testConstraint ttkmenu]} {
+    set ::tkcon::OPT(usehistory) 0
+    set ::tkcon::PRIV(showOnStartup) 0
+    ::tkcon::Init -root .standalone -ttkmenu 1 -rcfile [file join [temporaryDirectory] nonexistent-tkconrc]
+    rename ::puts {}
+    rename ::tkcon_tcl_puts ::puts
+    tkcon show
+    update
+}
+
+test themed-2.1 {standalone strip keeps the original console commands} -constraints ttkmenu -body {
+    set bar .standalone.menustrip
+    $bar post Console
+    set m [::ttkmenu::posted]
+    list [.standalone cget -menu] [winfo manager $bar] [$bar cget -keyboard] $m \
+	    [$m entrycget "New Console" -command] [$m entrycget "New Tab" -command]
+} -cleanup {
+    ::ttkmenu::unpost
+} -result {{} grid 1 .standalone.mbar.console ::tkcon::New ::tkcon::NewTab}
+
+test themed-2.2 {popup remains usable with the standalone strip hidden} -constraints ttkmenu -body {
+    .standalone.mbar.prefs invoke "Show Menubar"
+    ::tkcon::PopupMenu [winfo rootx .standalone] [winfo rooty .standalone]
+    set result [list [winfo manager .standalone.menustrip] [::ttkmenu::posted]]
+    ::ttkmenu::unpost
+    .standalone.mbar.pop.prefs invoke "Show Menubar"
+    lappend result [winfo manager .standalone.menustrip]
+} -result {{} .standalone.mbar.pop grid}
+
+test themed-2.3 {editor has independent menus and the text row expands} -constraints ttkmenu -setup {
+    edit -type error example
+    set w .standalone.__edit1
+    update
+} -body {
+    $w.menustrip post Edit
+    list [$w cget -menu] [::ttkmenu::posted] [dict get [grid info $w.text] -row] \
+	    [grid rowconfigure $w 1 -weight] [grid rowconfigure $w 0 -weight]
+} -cleanup {
+    destroy $w
+} -result {{} .standalone.__edit1.mbar.edit 1 1 0}
+
+cleanupTests
+destroy .
